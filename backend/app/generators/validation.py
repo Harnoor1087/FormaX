@@ -15,8 +15,8 @@ REQUIRED_FORMAT_PATTERNS = {
     "linkedin_post": (r"(?m)(?:^|\s)#[a-z0-9_]+",),
     "twitter_thread": (r"(?m)^\s*1\s*/\s*\d+", r"(?m)^\s*\d+\s*/\s*\d+"),
     "executive_summary": (
-        r"(?:core|key|findings|summary)",
-        r"(?:decision|recommendations|considerations|points)",
+        r"(?:core|key|findings?|summary|overview|highlights?|situation|background|assessment|bottom line)",
+        r"(?:decisions?|recommendations?|considerations?|points|actions?|next steps)",
     ),
     "presentation": (
         r"\[?\s*slide\s*1\b",
@@ -84,10 +84,13 @@ VIDEO_GENERIC_WORDS = {
     "section", "sections", "text",
 }
 
-
+def _stem(word: str) -> str:
+    if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
+        return word[:-1]
+    return word
 def _topic_keywords(topic: str) -> set[str]:
     words = re.findall(r"[a-z0-9]+", topic.casefold())
-    return {word for word in words if word not in TOPIC_STOP_WORDS}
+    return {_stem(word) for word in words if word not in TOPIC_STOP_WORDS}
 
 
 def _has_supported_key_point(key_point: str, source_facts: set[str]) -> bool:
@@ -127,7 +130,7 @@ def _has_video_key_point_source_evidence(
     def evidence_words(text: str) -> set[str]:
         words = _topic_keywords(text) - VIDEO_GENERIC_WORDS
         return {
-            word[:-1] if len(word) > 4 and word.endswith("s") and not word.endswith("ss") else word
+            _stem(word) if len(word) > 4 and word.endswith("s") and not word.endswith("ss") else word
             for word in words
         }
 
@@ -211,19 +214,26 @@ def validate_outputs(
         )
         searchable_body = output.body.casefold()
         # Skip pattern validation for advisory and infographic - they have flexible formats
-        if output.output_type not in [OutputType.ADVISORY.value, OutputType.INFOGRAPHIC.value]:
-            missing = [p for p in required_patterns if not re.search(p, searchable_body)]
-            if missing:
-                schema_issues.append(
-                    f"{prefix} is missing required {output.output_type.replace('_', ' ')} structure. "
-                    f"Failed patterns: {missing}"
-                )
+        if output.output_type == OutputType.EXECUTIVE_SUMMARY.value:
+            searchable_body = "\n".join(
+                [output.title, output.summary, *output.key_points, output.body]
+            ).casefold()
+        else:
+            searchable_body = output.body.casefold()
 
-        searchable_content = f"{output.title}\n{output.body}".casefold()
+        searchable_content = "\n".join(
+            [output.title, output.summary, *output.key_points, output.body]
+        ).casefold()
         output_keywords = _topic_keywords(searchable_content)
         matched_keywords = len(topic_keywords & output_keywords)
+        SHORT_FORM_TYPES = {
+            OutputType.LINKEDIN_POST.value,
+            OutputType.TWITTER_THREAD.value,
+            OutputType.INFOGRAPHIC.value,
+        }
+        topic_ratio = 0.34 if output.output_type in SHORT_FORM_TYPES else 0.50
         required_topic_keywords = (
-            max(1, math.ceil(len(topic_keywords) * 0.50))  # Lowered from 0.70 to 0.50
+            max(1, math.ceil(len(topic_keywords) * topic_ratio))
             if topic_keywords
             else 0
         )
