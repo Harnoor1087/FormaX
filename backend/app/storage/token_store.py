@@ -1,22 +1,29 @@
+import hashlib
 import json
 import secrets
 import sqlite3
 import uuid
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ..config import settings
+
+VALID_TOKEN_ROLES = ("operator", "reviewer", "admin")
 
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _hash_token(token_value: str) -> str:
+    return hashlib.sha256(token_value.encode("utf-8")).hexdigest()
+
+
 class TokenStore:
     """
     Manages API tokens with database persistence.
-    Supports token generation, revocation, expiration, and audit trail.
+    Supports SHA-256 token hashing, generation, revocation, expiration, and audit trail.
     """
 
     def __init__(self, database_path: Optional[str] = None):
@@ -32,39 +39,81 @@ class TokenStore:
 
     def _initialize(self) -> None:
         with self._connect() as connection:
-            connection.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS api_tokens (
-                    token_id TEXT PRIMARY KEY,
-                    token_value TEXT NOT NULL UNIQUE,
-                    token_name TEXT NOT NULL,
-                    role TEXT NOT NULL CHECK (role IN ('operator', 'reviewer')),
-                    created_by TEXT,
-                    created_at TEXT NOT NULL,
-                    expires_at TEXT,
-                    last_used_at TEXT,
-                    is_active INTEGER NOT NULL DEFAULT 1,
-                    metadata_json TEXT
-                );
-                
-                CREATE TABLE IF NOT EXISTS token_usage_log (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    token_id TEXT NOT NULL REFERENCES api_tokens(token_id) ON DELETE CASCADE,
-                    endpoint TEXT NOT NULL,
-                    client_ip TEXT,
-                    used_at TEXT NOT NULL
-                );
-                
-                CREATE INDEX IF NOT EXISTS idx_tokens_active
-                    ON api_tokens(is_active, expires_at);
-                    
-                CREATE INDEX IF NOT EXISTS idx_token_value
-                    ON api_tokens(token_value) WHERE is_active = 1;
-                    
-                CREATE INDEX IF NOT EXISTS idx_token_usage_token
-                    ON token_usage_log(token_id, used_at DESC);
-                """
-            )
+            existing_schema = connection.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'api_tokens'"
+            ).fetchone()
+
+            if existing_schema is None:
+                connection.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS api_tokens (
+                        token_id TEXT PRIMARY KEY,
+                        token_value TEXT NOT NULL UNIQUE,
+                        token_name TEXT NOT NULL,
+                        role TEXT NOT NULL CHECK (role IN ('operator', 'reviewer', 'admin')),
+                        created_by TEXT,
+                        created_at TEXT NOT NULL,
+                        expires_at TEXT,
+                        last_used_at TEXT,
+                        is_active INTEGER NOT NULL DEFAULT 1,
+                        metadata_json TEXT
+                    );
+
+                    CREATE TABLE IF NOT EXISTS token_usage_log (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        token_id TEXT NOT NULL REFERENCES api_tokens(token_id) ON DELETE CASCADE,
+                        endpoint TEXT NOT NULL,
+                        client_ip TEXT,
+                        used_at TEXT NOT NULL
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_tokens_active
+                        ON api_tokens(is_active, expires_at);
+
+                    CREATE INDEX IF NOT EXISTS idx_token_value
+                        ON api_tokens(token_value) WHERE is_active = 1;
+
+                    CREATE INDEX IF NOT EXISTS idx_token_usage_token
+                        ON token_usage_log(token_id, used_at DESC);
+                    """
+                )
+            elif "'admin'" not in (existing_schema["sql"] or ""):
+                # Upgrade existing table constraint to permit 'admin' tokens cleanly.
+                connection.executescript(
+                    """
+                    PRAGMA foreign_keys = OFF;
+                    CREATE TABLE api_tokens_new (
+                        token_id TEXT PRIMARY KEY,
+                        token_value TEXT NOT NULL UNIQUE,
+                        token_name TEXT NOT NULL,
+                        role TEXT NOT NULL CHECK (role IN ('operator', 'reviewer', 'admin')),
+                        created_by TEXT,
+                        created_at TEXT NOT NULL,
+                        expires_at TEXT,
+                        last_used_at TEXT,
+                        is_active INTEGER NOT NULL DEFAULT 1,
+                        metadata_json TEXT
+                    );
+                    INSERT INTO api_tokens_new
+                        SELECT token_id, token_value, token_name, role, created_by,
+                               created_at, expires_at, last_used_at, is_active, metadata_json
+                        FROM api_tokens;
+                    DROP TABLE api_tokens;
+                    ALTER TABLE api_tokens_new RENAME TO api_tokens;
+                    CREATE INDEX IF NOT EXISTS idx_tokens_active
+                        ON api_tokens(is_active, expires_at);
+                    CREATE INDEX IF NOT EXISTS idx_token_value
+                        ON api_tokens(token_value) WHERE is_active = 1;
+                    PRAGMA foreign_keys = ON;
+                    """
+                )
+
+    def has_active_tokens(self) -> bool:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT 1 FROM api_tokens WHERE is_active = 1 LIMIT 1"
+            ).fetchone()
+        return row is not None
 
     def generate_token(
         self,
@@ -75,15 +124,18 @@ class TokenStore:
         metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Generate a new API token with the specified parameters."""
-        if role not in ("operator", "reviewer"):
-            raise ValueError(f"Invalid role: {role}. Must be 'operator' or 'reviewer'.")
+        if role not in VALID_TOKEN_ROLES:
+            raise ValueError(
+                f"Invalid role: {role}. Must be 'operator', 'reviewer', or 'admin'."
+            )
 
         token_id = str(uuid.uuid4())
         token_value = f"ftx_{secrets.token_urlsafe(32)}"
+        token_hash = _hash_token(token_value)
         created_at = _utc_now()
         expires_at = None
 
-        if expires_in_days:
+        if expires_in_days is not None:
             expiry = datetime.now(timezone.utc) + timedelta(days=expires_in_days)
             expires_at = expiry.isoformat()
 
@@ -94,7 +146,7 @@ class TokenStore:
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     token_id,
-                    token_value,
+                    token_hash,
                     token_name,
                     role,
                     created_by,
@@ -114,28 +166,26 @@ class TokenStore:
         }
 
     def validate_token(self, token_value: str) -> Optional[Dict[str, Any]]:
-        """Validate a token and return its details if valid."""
+        """Validate a token (by SHA-256 hash, with legacy plaintext fallback) and return its details."""
+        token_hash = _hash_token(token_value)
         with self._connect() as connection:
             row = connection.execute(
                 """SELECT token_id, token_name, role, created_at, expires_at, last_used_at, metadata_json
                    FROM api_tokens
-                   WHERE token_value = ? AND is_active = 1""",
-                (token_value,),
+                   WHERE (token_value = ? OR token_value = ?) AND is_active = 1""",
+                (token_hash, token_value),
             ).fetchone()
 
             if row is None:
                 return None
 
-            # Check expiration
             if row["expires_at"]:
                 try:
                     expires = datetime.fromisoformat(row["expires_at"])
                     if datetime.now(timezone.utc) > expires:
-                        # Auto-revoke expired token
                         self.revoke_token(row["token_id"])
                         return None
                 except (ValueError, TypeError):
-                    # Invalid expiration date - log and continue
                     return None
 
             return {
@@ -207,7 +257,7 @@ class TokenStore:
         """Get token details by ID (without exposing token_value)."""
         with self._connect() as connection:
             row = connection.execute(
-                """SELECT token_id, token_name, role, created_by, created_at, expires_at, 
+                """SELECT token_id, token_name, role, created_by, created_at, expires_at,
                           last_used_at, is_active, metadata_json
                    FROM api_tokens WHERE token_id = ?""",
                 (token_id,),
@@ -260,4 +310,3 @@ class TokenStore:
 
 
 token_store = TokenStore()
-

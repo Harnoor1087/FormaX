@@ -1,5 +1,4 @@
 import json
-import re
 from typing import Callable, Optional
 
 from ..errors import LanguageGenerationUnavailable
@@ -54,7 +53,12 @@ class ContentGenerator:
 
     @property
     def generation_mode(self) -> str:
-        return "gemini" if self.model_client.api_key else "template"
+        provider = self.model_client.active_provider()
+        if provider == "local":
+            return "local_llm"
+        if provider == "gemini":
+            return "gemini"
+        return "template"
 
     def generate(
         self,
@@ -63,16 +67,18 @@ class ContentGenerator:
         template_generator: Callable[[StructuredContext], GenerateOutputItem],
     ) -> GenerateOutputItem:
         language = context.parameters.language
-        if not self.model_client.api_key:
+        active = self.model_client.active_provider()
+        if active == "template":
             if language != "English":
                 raise LanguageGenerationUnavailable(
-                    f"{language} content requires Gemini API key. "
-                    "Please configure GEMINI_API_KEY in .env file."
+                    f"{language} drafts require an AI provider (Gemini or local LLM); "
+                    "English template fallback is disabled for non-English requests."
                 )
             return template_generator(context).model_copy(
                 update={"generation_mode": "template"}
             )
 
+        target_mode = "local_llm" if active == "local" else "gemini"
         prompt = self._build_prompt(context, output_type)
         try:
             response = self.model_client.generate_json(
@@ -85,22 +91,21 @@ class ContentGenerator:
                 raise
             if language != "English":
                 raise LanguageGenerationUnavailable(
-                    f"Gemini is temporarily unavailable for the requested {language} draft. "
+                    f"AI provider is temporarily unavailable for the requested {language} draft. "
                     "English template fallback is disabled for non-English requests."
                 ) from exc
             return template_generator(context).model_copy(
                 update={"generation_mode": "template_fallback"}
             )
+
         response["output_type"] = output_type.value
         output = GenerateOutputItem.model_validate(response)
         if not self._uses_requested_script(output, language):
             raise LanguageGenerationUnavailable(
-                f"Gemini did not return the requested {language} script. "
+                f"AI provider did not return the requested {language} script. "
                 "No draft was saved; retry generation."
             )
-        return output.model_copy(
-            update={"generation_mode": "gemini"}
-        )
+        return output.model_copy(update={"generation_mode": target_mode})
 
     @staticmethod
     def _uses_requested_script(output: GenerateOutputItem, language: str) -> bool:

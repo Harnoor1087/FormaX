@@ -2,11 +2,13 @@ import { useEffect, useState } from 'react';
 import { getGeneration, listGenerations } from './api';
 import Results from './Results.jsx';
 
-export default function History({ accessToken, role }) {
+export default function History({ accessToken, role, permissions = [] }) {
   const [generations, setGenerations] = useState([]);
   const [selected, setSelected] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+
+  const canReview = permissions.includes('draft:approve') || role === 'reviewer';
 
   useEffect(() => {
     if (!accessToken) {
@@ -17,6 +19,7 @@ export default function History({ accessToken, role }) {
       return undefined;
     }
     let active = true;
+    setLoading(true);
     listGenerations(accessToken)
       .then((items) => { if (active) setGenerations(items); })
       .catch((err) => { if (active) setError(err.message); })
@@ -41,7 +44,7 @@ export default function History({ accessToken, role }) {
         <h1>Generation history</h1>
         <p>Review saved drafts, validation results, and approval status.</p>
       </header>
-      {!accessToken && <p className="note">Connect with an operator or reviewer token to view saved generations.</p>}
+      {!accessToken && <p className="note">Connect with an operator, reviewer, or admin account to view saved generations.</p>}
       {loading && accessToken && <p>Loading saved generations…</p>}
       {error && <p className="err" role="alert">{error}</p>}
       {!loading && !error && accessToken && generations.length === 0 && (
@@ -57,7 +60,10 @@ export default function History({ accessToken, role }) {
             >
               <span>
                 <strong>{new Date(item.created_at).toLocaleString()}</strong>
-                <small>{item.request_id} · {item.generation_mode} · {item.output_count} draft{item.output_count === 1 ? '' : 's'}</small>
+                <small>
+                  {item.request_id} · {item.generation_mode} · {item.output_count} draft{item.output_count === 1 ? '' : 's'}
+                  {item.created_by_username ? ` · by @${item.created_by_username}` : ''}
+                </small>
               </span>
               <span className="mono">{item.approved_count}/{item.output_count} approved</span>
             </button>
@@ -69,7 +75,7 @@ export default function History({ accessToken, role }) {
         <Results
           outputs={selected.outputs}
           accessToken={accessToken}
-          canReview={role === 'reviewer'}
+          canReview={canReview}
           generationMode={selected.generation_mode}
         />
       )}

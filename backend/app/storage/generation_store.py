@@ -5,9 +5,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
+from ..config import settings
 from ..schemas.context import StructuredContext
 from ..schemas.response import GenerateOutputItem, OutputValidation
-from ..config import settings
 
 
 def _utc_now() -> str:
@@ -37,7 +37,10 @@ class GenerationStore:
                     source_text TEXT NOT NULL,
                     context_json TEXT NOT NULL,
                     validation_json TEXT NOT NULL,
-                    generation_mode TEXT NOT NULL DEFAULT 'template'
+                    generation_mode TEXT NOT NULL DEFAULT 'template',
+                    created_by_user_id TEXT,
+                    created_by_username TEXT,
+                    created_by_token_id TEXT
                 );
                 CREATE TABLE IF NOT EXISTS generation_outputs (
                     id TEXT PRIMARY KEY,
@@ -53,6 +56,7 @@ class GenerationStore:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     approved_at TEXT,
+                    approved_by_user_id TEXT,
                     export_count INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS generation_events (
@@ -93,13 +97,21 @@ class GenerationStore:
                 connection.execute(
                     "ALTER TABLE generations ADD COLUMN generation_mode TEXT NOT NULL DEFAULT 'template'"
                 )
+            if "created_by_user_id" not in generation_columns:
+                connection.execute("ALTER TABLE generations ADD COLUMN created_by_user_id TEXT")
+            if "created_by_username" not in generation_columns:
+                connection.execute("ALTER TABLE generations ADD COLUMN created_by_username TEXT")
+            if "created_by_token_id" not in generation_columns:
+                connection.execute("ALTER TABLE generations ADD COLUMN created_by_token_id TEXT")
+
             output_columns = {
                 row["name"] for row in connection.execute("PRAGMA table_info(generation_outputs)")
             }
             if "generation_mode" not in output_columns:
-                connection.execute(
-                    "ALTER TABLE generation_outputs ADD COLUMN generation_mode TEXT"
-                )
+                connection.execute("ALTER TABLE generation_outputs ADD COLUMN generation_mode TEXT")
+            if "approved_by_user_id" not in output_columns:
+                connection.execute("ALTER TABLE generation_outputs ADD COLUMN approved_by_user_id TEXT")
+
             connection.execute(
                 """UPDATE video_jobs SET status = 'failed',
                    error = 'The server restarted before video generation was submitted.',
@@ -128,6 +140,7 @@ class GenerationStore:
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
             "approved_at": row["approved_at"],
+            "approved_by_user_id": row["approved_by_user_id"],
             "export_count": row["export_count"],
         }
 
@@ -138,6 +151,9 @@ class GenerationStore:
         validation: OutputValidation,
         outputs: Sequence[GenerateOutputItem],
         generation_mode: str = "template",
+        created_by_user_id: Optional[str] = None,
+        created_by_username: Optional[str] = None,
+        created_by_token_id: Optional[str] = None,
     ) -> tuple[str, List[GenerateOutputItem]]:
         generation_id = str(uuid.uuid4())
         created_at = _utc_now()
@@ -146,8 +162,9 @@ class GenerationStore:
         with self._connect() as connection:
             connection.execute(
                 """INSERT INTO generations
-                   (id, request_id, created_at, source_text, context_json, validation_json, generation_mode)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                   (id, request_id, created_at, source_text, context_json, validation_json,
+                    generation_mode, created_by_user_id, created_by_username, created_by_token_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     generation_id,
                     request_id,
@@ -156,6 +173,9 @@ class GenerationStore:
                     context.model_dump_json(),
                     validation.model_dump_json(),
                     generation_mode,
+                    created_by_user_id,
+                    created_by_username,
+                    created_by_token_id,
                 ),
             )
             for output in outputs:
@@ -188,19 +208,38 @@ class GenerationStore:
 
         return generation_id, saved_outputs
 
-    def list_generations(self, limit: int = 50, offset: int = 0) -> List[Dict[str, Any]]:
-        with self._connect() as connection:
-            rows = connection.execute(
-                """SELECT g.id, g.request_id, g.created_at, g.validation_json, g.generation_mode,
+    def list_generations(
+        self,
+        limit: int = 50,
+        offset: int = 0,
+        *,
+        owner_user_id: Optional[str] = None,
+        owner_token_id: Optional[str] = None,
+        restrict_to_owner: bool = False,
+    ) -> List[Dict[str, Any]]:
+        query = """SELECT g.id, g.request_id, g.created_at, g.validation_json, g.generation_mode,
+                          g.created_by_user_id, g.created_by_username, g.created_by_token_id,
                           COUNT(o.id) AS output_count,
                           SUM(CASE WHEN o.review_status = 'approved' THEN 1 ELSE 0 END) AS approved_count
                    FROM generations g
-                   LEFT JOIN generation_outputs o ON o.generation_id = g.id
-                   GROUP BY g.id
-                   ORDER BY g.created_at DESC
-                   LIMIT ? OFFSET ?""",
-                (limit, offset),
-            ).fetchall()
+                   LEFT JOIN generation_outputs o ON o.generation_id = g.id"""
+        params: List[Any] = []
+
+        if restrict_to_owner:
+            if owner_user_id:
+                query += " WHERE g.created_by_user_id = ?"
+                params.append(owner_user_id)
+            elif owner_token_id:
+                query += " WHERE g.created_by_token_id = ?"
+                params.append(owner_token_id)
+            else:
+                query += " WHERE g.created_by_user_id IS NULL AND g.created_by_token_id IS NULL"
+
+        query += " GROUP BY g.id ORDER BY g.created_at DESC LIMIT ? OFFSET ?"
+        params.extend([limit, offset])
+
+        with self._connect() as connection:
+            rows = connection.execute(query, params).fetchall()
         return [
             {
                 "generation_id": row["id"],
@@ -208,6 +247,8 @@ class GenerationStore:
                 "created_at": row["created_at"],
                 "validation": json.loads(row["validation_json"]),
                 "generation_mode": row["generation_mode"],
+                "created_by_user_id": row["created_by_user_id"],
+                "created_by_username": row["created_by_username"],
                 "output_count": row["output_count"],
                 "approved_count": row["approved_count"] or 0,
             }
@@ -238,6 +279,9 @@ class GenerationStore:
             "context": json.loads(generation["context_json"]),
             "validation": json.loads(generation["validation_json"]),
             "generation_mode": generation["generation_mode"],
+            "created_by_user_id": generation["created_by_user_id"],
+            "created_by_username": generation["created_by_username"],
+            "created_by_token_id": generation["created_by_token_id"],
             "outputs": [self._decode_output(row) for row in output_rows],
             "events": [
                 {"output_id": row["output_id"], "action": row["action"], "created_at": row["created_at"]}
@@ -269,7 +313,7 @@ class GenerationStore:
                 """UPDATE generation_outputs
                    SET title = ?, summary = ?, key_points_json = ?, body = ?,
                        validation_json = ?, review_status = 'draft', approved_at = NULL,
-                       updated_at = ?
+                       approved_by_user_id = NULL, updated_at = ?
                    WHERE id = ?""",
                 (
                     output.title,
@@ -295,7 +339,11 @@ class GenerationStore:
             )
         return self.get_output(output_id)
 
-    def approve_output(self, output_id: str) -> Optional[Dict[str, Any]]:
+    def approve_output(
+        self,
+        output_id: str,
+        approved_by_user_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
         now = _utc_now()
         with self._connect() as connection:
             row = connection.execute(
@@ -305,9 +353,9 @@ class GenerationStore:
                 return None
             connection.execute(
                 """UPDATE generation_outputs
-                   SET review_status = 'approved', approved_at = ?, updated_at = ?
+                   SET review_status = 'approved', approved_at = ?, approved_by_user_id = ?, updated_at = ?
                    WHERE id = ?""",
-                (now, now, output_id),
+                (now, approved_by_user_id, now, output_id),
             )
             connection.execute(
                 """INSERT INTO generation_events

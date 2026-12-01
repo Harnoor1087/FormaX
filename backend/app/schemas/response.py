@@ -3,10 +3,12 @@ from pydantic import BaseModel, Field
 from .context import StructuredContext
 from .security import SecurityAssessmentResult
 
+
 class OutputValidation(BaseModel):
     schema_valid: bool
     consistency_valid: bool
     issues: List[str] = Field(default_factory=list)
+
 
 class GenerateOutputItem(BaseModel):
     """
@@ -19,8 +21,11 @@ class GenerateOutputItem(BaseModel):
     body: str
     output_id: Optional[str] = None
     review_status: str = "draft"
-    generation_mode: Optional[Literal["gemini", "template", "template_fallback"]] = None
+    generation_mode: Optional[
+        Literal["gemini", "local_llm", "template", "template_fallback"]
+    ] = None
     validation: Optional[OutputValidation] = None
+
 
 class GenerateResponse(BaseModel):
     """
@@ -32,6 +37,7 @@ class GenerateResponse(BaseModel):
     generation_mode: str = "template"
     security: Optional[SecurityAssessmentResult] = None
     validation: Optional[OutputValidation] = None
+
 
 class ProcessResponse(BaseModel):
     """
@@ -46,6 +52,7 @@ class ProcessResponse(BaseModel):
     validation: Optional[OutputValidation] = None
     outputs: List[GenerateOutputItem] = Field(default_factory=list, description="Populated by Member 3 generators")
     errors: List[str] = Field(default_factory=list, description="Any warnings or error details")
+
 
 class GenerateOutputUpdate(BaseModel):
     title: str = Field(..., min_length=1, max_length=500)

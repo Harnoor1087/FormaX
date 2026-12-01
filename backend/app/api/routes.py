@@ -13,7 +13,7 @@ from pptx.enum.shapes import MSO_SHAPE
 from pptx.enum.text import PP_ALIGN
 from pptx.util import Inches, Pt
 from ..config import settings
-from ..schemas.request import TransformRequest
+from ..schemas.request import OutputType, TransformRequest
 from ..schemas.response import (
     ProcessResponse,
     GenerateResponse,
@@ -33,13 +33,15 @@ from ..security.security_policy import evaluate_security_policy
 from ..security.rate_limiter import rate_limit_dependency
 from ..security.sensitive_data_filter import sensitive_filter
 from ..security.audit_logger import audit_logger
-from ..security.api_auth import ApiRole, require_roles
+from ..security.api_auth import AuthContext, get_auth_context, require_permission
+from ..security.rbac import Permission
 from ..errors import LanguageGenerationUnavailable
 from ..ingestion.layout_normalizer import clean_layout_artifacts, structure_document_text
 from ..ingestion.transcript_normalizer import clean_transcript, parse_speaker_segments
 from ..ingestion.content_classifier import classify_content_type, ContentTypeResult
 from ..ai.context_analyzer import ContextAnalyzer
 from ..ai.content_generator import content_generator
+from ..ai.local_video import render_local_mp4
 from ..ai.veo_video import build_video_prompt, veo_video_generator
 from ..routing.format_router import default_router
 from ..generators.validation import validate_output, validate_outputs
@@ -55,6 +57,7 @@ def _save_generated_outputs(
     request_id: str,
     context: StructuredContext,
     outputs: List[GenerateOutputItem],
+    auth: Optional[AuthContext] = None,
 ) -> tuple[str, OutputValidation, List[GenerateOutputItem]]:
     validation = validate_outputs(context, outputs)
     validated_outputs = [
@@ -67,6 +70,9 @@ def _save_generated_outputs(
         validation=validation,
         outputs=validated_outputs,
         generation_mode=_generation_mode_for(validated_outputs),
+        created_by_user_id=auth.user_id if auth else None,
+        created_by_username=auth.username if auth else None,
+        created_by_token_id=auth.token_id if auth else None,
     )
     return generation_id, validation, saved_outputs
 
@@ -75,9 +81,13 @@ def _generation_mode_for(outputs: List[GenerateOutputItem]) -> str:
     modes = {output.generation_mode for output in outputs if output.generation_mode}
     if "template_fallback" in modes:
         return "template_fallback"
+    if modes == {"local_llm"}:
+        return "local_llm"
     if modes == {"template"}:
         return "template"
-    if modes == {"gemini", "template"}:
+    if modes == {"gemini"}:
+        return "gemini"
+    if modes == {"gemini", "template"} or modes == {"local_llm", "template"}:
         return "mixed"
     return content_generator.generation_mode
 
@@ -284,6 +294,16 @@ def _build_presentation(output: Dict[str, Any]) -> BytesIO:
     return content
 
 
+def _resolved_video_provider() -> str:
+    if settings.VIDEO_PROVIDER == "local":
+        return "local"
+    if settings.VIDEO_PROVIDER == "veo":
+        return "veo"
+    if settings.LLM_PROVIDER == "local":
+        return "local"
+    return "veo"
+
+
 @router.get("/health", tags=["System"])
 def health_check():
     """Health status and diagnostic endpoint."""
@@ -291,21 +311,22 @@ def health_check():
         "status": "healthy",
         "service": "FormaX AI Backend",
         "role": "AI Pipeline, Generation & Review",
-        "version": "1.0.0"
+        "version": "1.0.0",
+        "llm_provider": content_generator.model_client.active_provider(),
+        "video_provider": _resolved_video_provider(),
     }
 
 @router.get("/v1/auth/me", tags=["Authentication"])
-def get_current_user_role(auth: tuple[ApiRole, Optional[str]] = Depends(require_roles("operator", "reviewer"))):
-    role, token_id = auth
-    return {"role": role, "token_id": token_id}
+def get_current_user_role(auth: AuthContext = Depends(get_auth_context)):
+    return {"role": auth.role.value}
 
 @router.get("/v1/security/audit-trail", tags=["Security Governance"])
 def get_audit_trail(
     limit: int = 50,
-    auth: tuple[ApiRole, Optional[str]] = Depends(require_roles("operator", "reviewer")),
+    _auth: AuthContext = Depends(require_permission(Permission.AUDIT_READ)),
 ):
     """
-    Operator access to immutable security audit trail (Synopsis Section 5).
+    Reviewer/Admin access to immutable security audit trail.
     Exposes security decisions and flags without leaking credentials.
     """
     events = audit_logger.get_recent_events(limit=limit)
@@ -318,25 +339,63 @@ def get_audit_trail(
 def list_generations(
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
-    auth: tuple[ApiRole, Optional[str]] = Depends(require_roles("operator", "reviewer")),
+    auth: AuthContext = Depends(get_auth_context),
 ):
-    return {"generations": generation_store.list_generations(limit=limit, offset=offset)}
+    can_read_all = auth.has_permission(Permission.GENERATIONS_READ_ALL)
+    can_read_own = auth.has_permission(Permission.GENERATIONS_READ_OWN)
+    if not can_read_all and not can_read_own:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Your role does not have permission to read generations.",
+        )
+    return {
+        "generations": generation_store.list_generations(
+            limit=limit,
+            offset=offset,
+            owner_user_id=auth.user_id,
+            owner_token_id=auth.token_id,
+            restrict_to_owner=not can_read_all,
+        )
+    }
 
 @router.get("/v1/generations/{generation_id}", tags=["Generation Review"])
 def get_generation(
     generation_id: str,
-    auth: tuple[ApiRole, Optional[str]] = Depends(require_roles("operator", "reviewer")),
+    auth: AuthContext = Depends(get_auth_context),
 ):
+    can_read_all = auth.has_permission(Permission.GENERATIONS_READ_ALL)
+    can_read_own = auth.has_permission(Permission.GENERATIONS_READ_OWN)
+    if not can_read_all and not can_read_own:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Your role does not have permission to read generations.",
+        )
     generation = generation_store.get_generation(generation_id)
     if generation is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Generation not found.")
+    if not can_read_all:
+        owns_by_user = bool(auth.user_id and generation.get("created_by_user_id") == auth.user_id)
+        owns_by_token = bool(
+            not auth.user_id and auth.token_id and generation.get("created_by_token_id") == auth.token_id
+        )
+        owns_legacy = bool(
+            not auth.user_id
+            and not auth.token_id
+            and generation.get("created_by_user_id") is None
+            and generation.get("created_by_token_id") is None
+        )
+        if not (owns_by_user or owns_by_token or owns_legacy):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Operators can only view generations they created.",
+            )
     return generation
 
 @router.patch("/v1/outputs/{output_id}", tags=["Generation Review"])
 def edit_generated_output(
     output_id: str,
     update: GenerateOutputUpdate,
-    auth: tuple[ApiRole, Optional[str]] = Depends(require_roles("reviewer")),
+    _auth: AuthContext = Depends(require_permission(Permission.DRAFT_EDIT)),
 ):
     existing = generation_store.get_output(output_id)
     if existing is None:
@@ -362,23 +421,34 @@ def edit_generated_output(
 @router.post("/v1/outputs/{output_id}/approve", tags=["Generation Review"])
 def approve_generated_output(
     output_id: str,
-    auth: tuple[ApiRole, Optional[str]] = Depends(require_roles("reviewer")),
+    auth: AuthContext = Depends(require_permission(Permission.DRAFT_APPROVE)),
 ):
     output = generation_store.get_output(output_id)
     if output is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Generated output not found.")
+    generation = generation_store.get_generation(output["generation_id"])
+    if generation is not None:
+        same_user = bool(auth.user_id and generation.get("created_by_user_id") == auth.user_id)
+        same_token = bool(
+            not auth.user_id and auth.token_id and generation.get("created_by_token_id") == auth.token_id
+        )
+        if same_user or same_token:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Separation of duties: you cannot approve a draft you generated yourself.",
+            )
     validation = OutputValidation.model_validate(output["validation"])
     if not validation.schema_valid or not validation.consistency_valid:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={"message": "Output must pass schema and consistency validation before approval.", "issues": validation.issues},
         )
-    return generation_store.approve_output(output_id)
+    return generation_store.approve_output(output_id, approved_by_user_id=auth.user_id)
 
 @router.post("/v1/outputs/{output_id}/export", tags=["Generation Review"])
 def record_generated_output_export(
     output_id: str,
-    auth: tuple[ApiRole, Optional[str]] = Depends(require_roles("reviewer")),
+    _auth: AuthContext = Depends(require_permission(Permission.EXPORT_DOWNLOAD)),
 ):
     output = generation_store.record_export(output_id)
     if output is None:
@@ -394,7 +464,7 @@ def record_generated_output_export(
 )
 def export_presentation_pptx(
     output_id: str,
-    auth: tuple[ApiRole, Optional[str]] = Depends(require_roles("reviewer")),
+    _auth: AuthContext = Depends(require_permission(Permission.EXPORT_DOWNLOAD)),
 ):
     output = generation_store.get_output(output_id)
     if output is None:
@@ -432,12 +502,13 @@ def export_presentation_pptx(
 )
 def start_output_video(
     output_id: str,
-    auth: tuple[ApiRole, Optional[str]] = Depends(require_roles("reviewer")),
+    _auth: AuthContext = Depends(require_permission(Permission.VIDEO_RENDER)),
 ):
-    if not settings.GEMINI_API_KEY.strip():
+    video_provider = _resolved_video_provider()
+    if video_provider == "veo" and not settings.GEMINI_API_KEY.strip():
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Video generation is not configured. Set GEMINI_API_KEY in the backend .env and restart the server.",
+            detail="Video generation is not configured. Set GEMINI_API_KEY in .env or set VIDEO_PROVIDER=local.",
         )
 
     output = generation_store.get_output(output_id)
@@ -481,15 +552,35 @@ def start_output_video(
         ) from error
 
     generation_store.record_video_event(output_id, "video_generation_started")
-    prompt = build_video_prompt(
-        GenerateOutputItem(
-            output_type=output["output_type"],
-            title=output["title"],
-            summary=output["summary"],
-            key_points=output["key_points"],
-            body=output["body"],
-        )
+    item = GenerateOutputItem(
+        output_type=output["output_type"],
+        title=output["title"],
+        summary=output["summary"],
+        key_points=output["key_points"],
+        body=output["body"],
     )
+
+    if video_provider == "local":
+        try:
+            generation_store.submit_video_job(job["video_job_id"], "local:ffmpeg")
+            if generation_store.claim_video_download(job["video_job_id"]):
+                destination = _video_file_path(job["video_job_id"])
+                render_local_mp4(item, destination)
+                completed_job = generation_store.complete_video_job(
+                    job["video_job_id"],
+                    str(destination),
+                )
+                return _public_video_job(completed_job or generation_store.get_video_job(job["video_job_id"]))
+        except Exception as error:
+            logger.exception("Offline FFmpeg failed for video job %s", job["video_job_id"])
+            error_detail = f"Offline video synthesis failed: {error}"
+            generation_store.fail_video_job(job["video_job_id"], error_detail)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=error_detail,
+            ) from error
+
+    prompt = build_video_prompt(item)
     try:
         operation_name = veo_video_generator.start(prompt)
         submitted_job = generation_store.submit_video_job(job["video_job_id"], operation_name)
@@ -527,7 +618,7 @@ def start_output_video(
 @router.get("/v1/outputs/{output_id}/video", tags=["Video Generation"])
 def get_output_video_job(
     output_id: str,
-    auth: tuple[ApiRole, Optional[str]] = Depends(require_roles("reviewer")),
+    _auth: AuthContext = Depends(require_permission(Permission.VIDEO_RENDER)),
 ):
     if generation_store.get_output(output_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Generated output not found.")
@@ -538,7 +629,7 @@ def get_output_video_job(
 @router.get("/v1/video-jobs/{video_job_id}", tags=["Video Generation"])
 def get_video_job_status(
     video_job_id: str,
-    auth: tuple[ApiRole, Optional[str]] = Depends(require_roles("reviewer")),
+    _auth: AuthContext = Depends(require_permission(Permission.VIDEO_RENDER)),
 ):
     job = generation_store.get_video_job(video_job_id)
     if job is None:
@@ -616,7 +707,7 @@ def get_video_job_status(
 @router.get("/v1/video-jobs/{video_job_id}/download", tags=["Video Generation"])
 def download_video_job(
     video_job_id: str,
-    auth: tuple[ApiRole, Optional[str]] = Depends(require_roles("reviewer")),
+    _auth: AuthContext = Depends(require_permission(Permission.VIDEO_RENDER)),
 ):
     job = generation_store.get_video_job(video_job_id)
     if job is None:
@@ -651,7 +742,7 @@ def download_video_job(
     "/v1/ingestion/classify",
     response_model=ContentTypeResult,
     tags=["Ingestion & Pre-processing"],
-    dependencies=[Depends(require_roles("operator", "reviewer"))],
+    dependencies=[Depends(require_permission(Permission.INGESTION_CLASSIFY))],
 )
 def classify_source_content(request: dict):
     """
@@ -747,12 +838,13 @@ def inspect_source_security(
     "/v1/process",
     response_model=ProcessResponse,
     tags=["AI Pipeline"],
-    dependencies=[
-        Depends(rate_limit_dependency),
-        Depends(require_roles("operator", "reviewer")),
-    ],
+    dependencies=[Depends(rate_limit_dependency)],
 )
-def process_pipeline(request: TransformRequest, raw_req: Request):
+def process_pipeline(
+    request: TransformRequest,
+    raw_req: Request,
+    auth: AuthContext = Depends(require_permission(Permission.PIPELINE_RUN)),
+):
     """
     Core AI Pipeline & Security processing endpoint (Section 3.6).
     1. Enforces rate limiting per client IP.
@@ -851,7 +943,9 @@ def process_pipeline(request: TransformRequest, raw_req: Request):
 
     # 8. Route to generators
     outputs = _route_outputs(structured_context, request.output_types)
-    generation_id, validation, outputs = _save_generated_outputs(request_id, structured_context, outputs)
+    generation_id, validation, outputs = _save_generated_outputs(
+        request_id, structured_context, outputs, auth=auth
+    )
 
     return ProcessResponse(
         status="success",
@@ -869,12 +963,13 @@ def process_pipeline(request: TransformRequest, raw_req: Request):
     "/generate",
     response_model=GenerateResponse,
     tags=["Member 1 Compatibility"],
-    dependencies=[
-        Depends(rate_limit_dependency),
-        Depends(require_roles("operator", "reviewer")),
-    ],
+    dependencies=[Depends(rate_limit_dependency)],
 )
-def generate_compat(request: TransformRequest, raw_req: Request):
+def generate_compat(
+    request: TransformRequest,
+    raw_req: Request,
+    auth: AuthContext = Depends(require_permission(Permission.PIPELINE_RUN)),
+):
     """
     Compatibility bridge matching Member 1's frontend contract: POST /api/generate.
     """
@@ -943,7 +1038,9 @@ def generate_compat(request: TransformRequest, raw_req: Request):
     )
 
     outputs = _route_outputs(structured_context, request.output_types)
-    generation_id, validation, outputs = _save_generated_outputs(request_id, structured_context, outputs)
+    generation_id, validation, outputs = _save_generated_outputs(
+        request_id, structured_context, outputs, auth=auth
+    )
     return GenerateResponse(
         outputs=outputs,
         request_id=request_id,

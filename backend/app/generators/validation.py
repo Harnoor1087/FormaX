@@ -91,20 +91,20 @@ def _topic_keywords(topic: str) -> set[str]:
 
 
 def _has_supported_key_point(key_point: str, source_facts: set[str]) -> bool:
+    normalized = key_point.strip().casefold()
+    if normalized in source_facts:
+        return True
     key_point_words = _topic_keywords(key_point)
-    if len(key_point_words) < 2:
-        return True  # Allow very short key points
-    if not source_facts:
-        return True  # If no source facts, allow key point
+    if len(key_point_words) < 2 or not source_facts:
+        return False
     for source_fact in source_facts:
         source_words = _topic_keywords(source_fact)
         overlap = len(key_point_words & source_words)
-        if overlap >= 1:  # At least 1 word matches
+        if overlap >= 2:
             similarity = 2 * overlap / (len(key_point_words) + len(source_words))
-            if similarity >= 0.20:  # Very lenient threshold (was 0.25)
+            if similarity >= 0.45:
                 return True
-    # Fallback: if key point is reasonable length, allow it
-    return len(key_point_words) <= 6  # Increased from 5
+    return False
 
 
 def _source_evidence_windows(source_text: str) -> List[str]:
@@ -245,17 +245,6 @@ def validate_outputs(
             consistency_issues.append(f"{prefix} does not include the shared source topic.")
 
         for fact in output.key_points:
-            # Skip strict validation for formats that need flexibility
-            if output.output_type in [
-                OutputType.PRESENTATION.value, 
-                OutputType.EXECUTIVE_SUMMARY.value,
-                OutputType.LINKEDIN_POST.value,
-                OutputType.TWITTER_THREAD.value,
-                OutputType.ADVISORY.value,
-                OutputType.INFOGRAPHIC.value
-            ]:
-                continue
-                
             if language in {"Hindi", "Punjabi"}:
                 is_supported = _has_matching_numeric_anchors(fact, source_facts)
             else:
@@ -269,13 +258,6 @@ def validate_outputs(
                         source_evidence_windows,
                     )
             if not is_supported:
-                # Log for debugging
-                import logging
-                logger = logging.getLogger(__name__)
-                logger.warning(
-                    f"Validation failed for key point: '{fact}'. "
-                    f"Source facts: {list(source_facts)[:3]}"
-                )
                 consistency_issues.append(
                     f"{prefix} contains a key point that is not present in the shared analyzed facts."
                 )
