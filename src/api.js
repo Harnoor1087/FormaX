@@ -1,23 +1,26 @@
-const BASE = import.meta.env.VITE_API_URL || '';
+const rawBase = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '');
+const BASE = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(rawBase) ? '' : rawBase;
 const USE_MOCK = import.meta.env.VITE_USE_MOCK === 'true';
 const MOCK_AUTH = import.meta.env.VITE_MOCK_AUTH === 'true';
 
-
+const MOCK_PERMISSIONS = [
+  'pipeline:run',
+  'ingestion:classify',
+  'generations:read_all',
+  'draft:edit',
+  'draft:approve',
+  'export:download',
+  'video:render',
+  'audit:read',
+];
 
 async function request(path, options = {}, accessToken = '') {
   let res;
   try {
     const headers = new Headers(options.headers || {});
-    const sessionAuth = authHeader();
-
-    if (!headers.has('Authorization')) {
-      if (accessToken) {
-        headers.set('Authorization', `Bearer ${accessToken}`);
-      } else if (sessionAuth.Authorization) {
-        headers.set('Authorization', sessionAuth.Authorization);
-      }
+    if (accessToken && !headers.has('Authorization')) {
+      headers.set('Authorization', `Bearer ${accessToken}`);
     }
-
     res = await fetch(`${BASE}${path}`, { ...options, headers });
   } catch {
     throw new Error('Cannot reach the server. Check that the backend is running.');
@@ -40,25 +43,137 @@ async function request(path, options = {}, accessToken = '') {
   }
 }
 
+export async function getBootstrapStatus() {
+  if (USE_MOCK || MOCK_AUTH) {
+    return { bootstrap_required: false, has_users: true, static_tokens_configured: true };
+  }
+  return request('/api/v1/auth/bootstrap-status');
+}
+
+export async function bootstrapAdmin(payload) {
+  return request('/api/v1/auth/bootstrap-admin', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function loginWithPassword(payload) {
+  if (MOCK_AUTH) {
+    await new Promise((r) => setTimeout(r, 400));
+    return {
+      access_token: 'mock-token',
+      user: { username: payload.username || 'demo', display_name: 'Demo Reviewer', role: 'reviewer' },
+      permissions: MOCK_PERMISSIONS,
+    };
+  }
+  return request('/api/v1/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function logoutSession(accessToken) {
+  if (!accessToken || accessToken === 'mock-token' || MOCK_AUTH || USE_MOCK) return;
+  try {
+    await request('/api/v1/auth/logout', { method: 'POST' }, accessToken);
+  } catch {
+    /* ignore logout network errors on client sign-out */
+  }
+}
+
+export async function getSessionInfo(accessToken) {
+  if (USE_MOCK) {
+    return {
+      role: 'reviewer',
+      username: 'demo',
+      display_name: 'Demo Reviewer',
+      auth_type: 'mock',
+      permissions: MOCK_PERMISSIONS,
+    };
+  }
+  return request('/api/v1/auth/session', {}, accessToken);
+}
+
+export async function identifyAccessToken(accessToken) {
+  return getSessionInfo(accessToken);
+}
+
+export async function listUsers(accessToken) {
+  const result = await request('/api/v1/users', {}, accessToken);
+  return result.users || [];
+}
+
+export async function createUser(payload, accessToken) {
+  const result = await request('/api/v1/users', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  }, accessToken);
+  return result.user;
+}
+
+export async function updateUser(userId, payload, accessToken) {
+  const result = await request(`/api/v1/users/${encodeURIComponent(userId)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  }, accessToken);
+  return result.user;
+}
+
 /**
  * Hand-off to Member 2. POST /api/generate with:
  * { source_text, source_type, source_filename, output_types[], audience, tone,
  *   language, detail_level, objective }
- * Expected response:
- * { outputs: [{ output_type, title, summary, key_points: string[], body }] }
  */
 export async function generate(payload, accessToken) {
   if (USE_MOCK) return mockGenerate(payload);
   return request('/api/generate', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...authHeader() },
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   }, accessToken);
 }
 
-export async function identifyAccessToken(accessToken) {
-  if (USE_MOCK) return { role: 'reviewer' };
-  return request('/api/v1/auth/me', {}, accessToken);
+export async function inspectSourceSecurity(payload, accessToken) {
+  if (USE_MOCK) {
+    return {
+      request_id: 'sec_demo',
+      security: {
+        decision: 'allow',
+        risk_score: 0.0,
+        detected_signals: [],
+        reason_code: 'SEC_CLEAN',
+        explanation: 'Demo mode: source cleared security validation.',
+        sensitive_flags: [],
+        pii_redacted_count: 0,
+        sandbox_wrapped: true,
+      },
+      sanitized_preview: payload?.source_text || '',
+      redacted_counts: {},
+      total_redactions: 0,
+      content_type: 'General Communication',
+      domain: 'General Operations',
+      suggested_outputs: [],
+      source_length: (payload?.source_text || '').length,
+      sanitized_length: (payload?.source_text || '').length,
+      sandbox_tag: '<untrusted_source_content>',
+      policy_thresholds: { review_threshold: 0.4, block_threshold: 0.8 },
+    };
+  }
+  return request('/api/v1/security/inspect', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  }, accessToken);
+}
+
+export async function getSecurityAuditTrail(limit = 50, accessToken) {
+  if (USE_MOCK) return { total_records: 0, events: [] };
+  const safeLimit = Math.max(1, Math.min(200, Number(limit) || 50));
+  return request(`/api/v1/security/audit-trail?limit=${safeLimit}`, {}, accessToken);
 }
 
 export async function listGenerations(accessToken) {
@@ -171,27 +286,20 @@ async function mockGenerate(p) {
   };
 }
 
-function authHeader() {
-  try {
-    const t = sessionStorage.getItem('formax_token');
-    return t && t !== 'mock-token' ? { Authorization: `Bearer ${t}` } : {};
-  } catch { return {}; }
-}
-
 export async function login(token) {
   if (MOCK_AUTH) {
-    await new Promise((r) => setTimeout(r, 600));
-    return 'mock-token';
+    await new Promise((r) => setTimeout(r, 400));
+    return {
+      access_token: 'mock-token',
+      session: {
+        role: 'reviewer',
+        username: 'demo',
+        display_name: 'Demo Reviewer',
+        auth_type: 'mock',
+        permissions: MOCK_PERMISSIONS,
+      },
+    };
   }
-  let res;
-  try {
-    res = await fetch(`${BASE}/api/v1/auth/me`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-  } catch {
-    throw new Error('Cannot reach the server. Check that the backend is running.');
-  }
-  if (res.status === 401 || res.status === 403) throw new Error('Invalid access token.');
-  if (!res.ok) throw new Error(`Server error (${res.status}).`);
-  return token;
+  const session = await getSessionInfo(token);
+  return { access_token: token, session };
 }

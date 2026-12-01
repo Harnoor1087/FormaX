@@ -61,23 +61,34 @@ class SensitiveDataFilter:
                 detected.append(label)
         return list(dict.fromkeys(detected))
 
+    def redact_with_counts(self, text: str) -> Tuple[str, List[str], Dict[str, int]]:
+        """
+        Redacts detected sensitive strings and returns per-category replacement counts.
+        Returns:
+            Tuple of (redacted_text: str, detected_types: List[str], counts_by_type: Dict[str, int])
+        """
+        if not text:
+            return "", [], {}
+
+        redacted = text
+        detected: List[str] = []
+        counts: Dict[str, int] = {}
+
+        for pattern, replacement, label in self.patterns:
+            redacted, count = re.subn(pattern, replacement, redacted)
+            if count > 0:
+                detected.append(label)
+                counts[label] = counts.get(label, 0) + count
+
+        return redacted, list(dict.fromkeys(detected)), counts
+
     def redact(self, text: str) -> Tuple[str, List[str]]:
         """
         Redacts detected sensitive strings in the text.
         Returns:
             Tuple of (redacted_text: str, detected_types: List[str])
         """
-        if not text:
-            return "", []
-
-        redacted = text
-        detected = []
-
-        for pattern, replacement, label in self.patterns:
-            if re.search(pattern, redacted):
-                detected.append(label)
-                redacted = re.sub(pattern, replacement, redacted)
-
-        return redacted, list(dict.fromkeys(detected))
+        redacted, detected, _ = self.redact_with_counts(text)
+        return redacted, detected
 
 sensitive_filter = SensitiveDataFilter()

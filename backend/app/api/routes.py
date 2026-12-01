@@ -22,7 +22,11 @@ from ..schemas.response import (
     OutputValidation,
 )
 from ..schemas.context import StructuredContext, GenerationParameters
-from ..schemas.security import SecurityDecision
+from ..schemas.security import (
+    SecurityDecision,
+    SecurityInspectRequest,
+    SecurityInspectResponse,
+)
 from ..security.input_validator import normalize_text, validate_source_input
 from ..security.injection_detector import InjectionDetector
 from ..security.security_policy import evaluate_security_policy
@@ -661,6 +665,84 @@ def classify_source_content(request: dict):
     clean_text = clean_layout_artifacts(normalize_text(text))
     return classify_content_type(clean_text)
 
+
+@router.post(
+    "/v1/security/inspect",
+    response_model=SecurityInspectResponse,
+    tags=["Security Governance"],
+    dependencies=[Depends(rate_limit_dependency)],
+)
+def inspect_source_security(
+    request: SecurityInspectRequest,
+    raw_req: Request,
+    _auth: AuthContext = Depends(require_permission(Permission.PIPELINE_RUN)),
+):
+    """
+    Pre-generation AI Security Gate inspection endpoint.
+    Normalizes input, redacts PII, evaluates prompt-injection risk, logs the
+    security event, and returns a safe sanitized preview without invoking any LLM.
+    """
+    request_id = f"sec_{uuid.uuid4().hex[:10]}"
+    client_ip = raw_req.client.host if raw_req.client else "unknown"
+
+    normalized_raw = normalize_text(request.source_text)
+    clean_text, _layout_meta = structure_document_text(normalized_raw)
+
+    is_valid, error_msg = validate_source_input(clean_text)
+    if not is_valid:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=error_msg,
+        )
+
+    classification = classify_content_type(clean_text)
+
+    sensitive_flags: List[str] = []
+    redacted_counts: Dict[str, int] = {}
+    if settings.ENABLE_PII_REDACTION:
+        clean_text, sensitive_flags, redacted_counts = sensitive_filter.redact_with_counts(clean_text)
+
+    risk_score, signals = detector.scan(clean_text)
+    security_result = evaluate_security_policy(risk_score, signals)
+    total_redactions = sum(redacted_counts.values())
+    security_result = security_result.model_copy(
+        update={
+            "sensitive_flags": sensitive_flags,
+            "pii_redacted_count": total_redactions,
+            "sandbox_wrapped": True,
+        }
+    )
+
+    audit_logger.log_event(
+        request_id=request_id,
+        client_ip=client_ip,
+        decision=security_result.decision.value,
+        risk_score=security_result.risk_score,
+        detected_signals=security_result.detected_signals,
+        reason_code=security_result.reason_code,
+        output_types=["security_inspect"],
+        source_length=len(clean_text),
+        sensitive_flags=sensitive_flags,
+    )
+
+    return SecurityInspectResponse(
+        request_id=request_id,
+        security=security_result,
+        sanitized_preview=clean_text,
+        redacted_counts=redacted_counts,
+        total_redactions=total_redactions,
+        content_type=classification.content_type,
+        domain=classification.domain,
+        suggested_outputs=list(classification.suggested_outputs),
+        source_length=len(normalized_raw),
+        sanitized_length=len(clean_text),
+        sandbox_tag="<untrusted_source_content>",
+        policy_thresholds={
+            "review_threshold": settings.PROMPT_INJECTION_REVIEW_THRESHOLD,
+            "block_threshold": settings.PROMPT_INJECTION_BLOCK_THRESHOLD,
+        },
+    )
+
 @router.post(
     "/v1/process",
     response_model=ProcessResponse,
@@ -699,12 +781,19 @@ def process_pipeline(request: TransformRequest, raw_req: Request):
 
     # 3. PII / Sensitive data screening & redaction
     sensitive_flags = []
+    pii_counts: Dict[str, int] = {}
     if settings.ENABLE_PII_REDACTION:
-        clean_text, sensitive_flags = sensitive_filter.redact(clean_text)
+        clean_text, sensitive_flags, pii_counts = sensitive_filter.redact_with_counts(clean_text)
 
     # 4. Security Assessment
     risk_score, signals = detector.scan(clean_text)
-    security_result = evaluate_security_policy(risk_score, signals)
+    security_result = evaluate_security_policy(risk_score, signals).model_copy(
+        update={
+            "sensitive_flags": sensitive_flags,
+            "pii_redacted_count": sum(pii_counts.values()),
+            "sandbox_wrapped": True,
+        }
+    )
 
     # 5. Audit Logging (records event without raw secrets or credentials)
     output_type_names = [t.value for t in request.output_types]
@@ -798,12 +887,19 @@ def generate_compat(request: TransformRequest, raw_req: Request):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=error_msg)
 
     sensitive_flags = []
+    pii_counts: Dict[str, int] = {}
     if settings.ENABLE_PII_REDACTION:
-        clean_text, sensitive_flags = sensitive_filter.redact(clean_text)
+        clean_text, sensitive_flags, pii_counts = sensitive_filter.redact_with_counts(clean_text)
 
     # Security check
     risk_score, signals = detector.scan(clean_text)
-    security_result = evaluate_security_policy(risk_score, signals)
+    security_result = evaluate_security_policy(risk_score, signals).model_copy(
+        update={
+            "sensitive_flags": sensitive_flags,
+            "pii_redacted_count": sum(pii_counts.values()),
+            "sandbox_wrapped": True,
+        }
+    )
 
     # Audit Logging
     output_type_names = [t.value for t in request.output_types]
