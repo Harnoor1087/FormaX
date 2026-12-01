@@ -3,6 +3,10 @@ const BASE = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(rawBase) ? '' 
 const USE_MOCK = import.meta.env.VITE_USE_MOCK === 'true';
 const MOCK_AUTH = import.meta.env.VITE_MOCK_AUTH === 'true';
 
+function isMockSession(accessToken) {
+  return USE_MOCK && (!accessToken || accessToken === 'mock-token');
+}
+
 const MOCK_PERMISSIONS = [
   'pipeline:run',
   'ingestion:classify',
@@ -129,7 +133,7 @@ export async function updateUser(userId, payload, accessToken) {
  *   language, detail_level, objective }
  */
 export async function generate(payload, accessToken) {
-  if (USE_MOCK) return mockGenerate(payload);
+  if (isMockSession(accessToken)) return mockGenerate(payload);
   return request('/api/generate', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -138,7 +142,7 @@ export async function generate(payload, accessToken) {
 }
 
 export async function inspectSourceSecurity(payload, accessToken) {
-  if (USE_MOCK) {
+  if (isMockSession(accessToken)) {
     return {
       request_id: 'sec_demo',
       security: {
@@ -171,7 +175,7 @@ export async function inspectSourceSecurity(payload, accessToken) {
 }
 
 export async function getSecurityAuditTrail(limit = 50, accessToken) {
-  if (USE_MOCK) return { total_records: 0, integrity: { valid: true, total_events: 0, verified_events: 0, head_hash: 'GENESIS' }, events: [] };
+  if (isMockSession(accessToken)) return { total_records: 0, integrity: { valid: true, total_events: 0, verified_events: 0, head_hash: 'GENESIS' }, events: [] };
   const safeLimit = Math.max(1, Math.min(200, Number(limit) || 50));
   return request(`/api/v1/security/audit-trail?limit=${safeLimit}`, {}, accessToken);
 }
@@ -203,7 +207,7 @@ export async function exportSecurityAudit(format = 'csv', accessToken) {
 }
 
 export async function getQueueSummary(accessToken) {
-  if (USE_MOCK) {
+  if (isMockSession(accessToken)) {
     return {
       total_generations: 0,
       pending_review_outputs: 0,
@@ -216,7 +220,7 @@ export async function getQueueSummary(accessToken) {
 }
 
 export async function listGenerations(accessToken, filters = {}) {
-  if (USE_MOCK) return [];
+  if (isMockSession(accessToken)) return [];
   const params = new URLSearchParams();
   if (filters.reviewStatus && filters.reviewStatus !== 'all') {
     params.set('review_status', filters.reviewStatus);

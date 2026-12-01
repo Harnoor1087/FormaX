@@ -86,3 +86,30 @@ def test_operator_can_inspect_source_but_cannot_read_audit_trail(client):
 
     audit_resp = client.get("/api/v1/security/audit-trail", headers=op_headers)
     assert audit_resp.status_code == 403
+
+
+def test_security_inspect_redacts_email_and_indian_5_5_phone(client):
+    audit_logger.clear()
+    response = client.post(
+        "/api/v1/security/inspect",
+        json={
+            "source_text": (
+                "Applicant Profile\n"
+                "Ludhiana, Punjab, India\n"
+                "applicant.person@gmail.com · +91 90412-72921 · GitHub · LinkedIn\n"
+                "Current CGPA: 9.04/10 Expected 2027"
+            ),
+            "source_filename": "resume.pdf",
+        },
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["security"]["decision"] == "allow"
+    assert data["total_redactions"] == 2
+    assert data["redacted_counts"] == {"EMAIL_ADDRESS": 1, "PHONE_NUMBER": 1}
+    assert "[EMAIL_REDACTED]" in data["sanitized_preview"]
+    assert "[PHONE_REDACTED]" in data["sanitized_preview"]
+    assert "applicant.person@gmail.com" not in data["sanitized_preview"]
+    assert "90412-72921" not in data["sanitized_preview"]
+    assert "9.04/10" in data["sanitized_preview"]
+    assert "2027" in data["sanitized_preview"]

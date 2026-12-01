@@ -10,7 +10,7 @@ import SecurityAudit from './SecurityAudit.jsx';
 import { SecurityGatePanel, SecurityReceipt } from './SecurityGate.jsx';
 import { Sidebar, TopBar } from './Shell.jsx';
 
-const MOCK = import.meta.env.VITE_USE_MOCK !== 'false';
+const ENV_MOCK = import.meta.env.VITE_USE_MOCK === 'true';
 const MAX_CHARS = 50000;
 
 const MOCK_PERMISSIONS = [
@@ -34,6 +34,8 @@ export default function App({ onLogout, initialToken = '', initialIdentity = nul
   const [params, setParams] = useState(DEFAULTS);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const hasRealToken = Boolean(initialToken && initialToken !== 'mock-token');
+  const MOCK = ENV_MOCK && !hasRealToken;
   const [outputs, setOutputs] = useState(null);
   const [generationMode, setGenerationMode] = useState(MOCK ? 'mock' : null);
   const [generationMeta, setGenerationMeta] = useState(null);

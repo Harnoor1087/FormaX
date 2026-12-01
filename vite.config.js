@@ -81,8 +81,32 @@ function backendLauncherPlugin() {
   };
 }
 
+function resolveEnvMockOverride() {
+  const envPath = path.join(__dirname, '.env');
+  if (!fs.existsSync(envPath)) return undefined;
+  const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/);
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const match = /^VITE_USE_MOCK\s*=\s*(.*)$/.exec(trimmed);
+    if (match) {
+      return match[1].trim().replace(/^["']|["']$/g, '');
+    }
+  }
+  return undefined;
+}
+
+const explicitEnvMock = resolveEnvMockOverride();
+
 export default defineConfig({
   plugins: [react(), backendLauncherPlugin()],
+  ...(explicitEnvMock !== undefined
+    ? {
+        define: {
+          'import.meta.env.VITE_USE_MOCK': JSON.stringify(explicitEnvMock),
+        },
+      }
+    : {}),
   server: {
     host: '0.0.0.0',
     port: 3000,

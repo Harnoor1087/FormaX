@@ -175,9 +175,10 @@ button.primary { width: 100%; margin-top: 24px; padding: 13px; font-size: 1rem; 
 .sec-explain { margin: 12px 0 0; color: var(--ink); font-size: .92rem; }
 
 .sec-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--line); }
+.sec-metric { min-width: 0; }
 .sec-metric-label { font-size: .78rem; color: var(--muted); font-weight: 600; }
-.sec-metric-val { font-size: .95rem; font-weight: 700; margin-top: 4px; }
-.sec-metric-note { font-size: .8rem; color: var(--muted); margin-top: 6px; line-height: 1.4; }
+.sec-metric-val { font-size: .95rem; font-weight: 700; margin-top: 4px; overflow-wrap: anywhere; word-break: break-word; }
+.sec-metric-note { font-size: .8rem; color: var(--muted); margin-top: 6px; line-height: 1.4; overflow-wrap: break-word; }
 .sec-meter { height: 6px; background: var(--line); border-radius: 3px; margin-top: 8px; overflow: hidden; }
 .sec-meter-fill { height: 100%; background: var(--ok); transition: width .2s ease; }
 .sec-meter-fill.review { background: #c5841d; }
@@ -187,16 +188,16 @@ button.primary { width: 100%; margin-top: 24px; padding: 13px; font-size: 1rem; 
 .sec-gate-actions { margin-top: 16px; }
 .sec-gate-actions button { padding: 7px 14px; font-size: .85rem; }
 .sec-preview { margin-top: 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--field); overflow: hidden; }
-.sec-preview-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 8px 12px; border-bottom: 1px solid var(--line); font-size: .78rem; color: var(--muted); }
+.sec-preview-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; padding: 8px 12px; border-bottom: 1px solid var(--line); font-size: .78rem; color: var(--muted); }
 .sec-preview pre { margin: 0; padding: 12px; font: .8rem/1.55 var(--mono); white-space: pre-wrap; word-break: break-word; max-height: 240px; overflow-y: auto; }
 
 .sec-receipt { margin-top: 28px; padding: 16px 20px; }
 .sec-receipt-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px; }
 .sec-receipt-head .tiny { color: var(--muted); }
 .sec-steps { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
-.sec-step { display: grid; gap: 3px; }
+.sec-step { display: grid; gap: 3px; min-width: 0; }
 .sec-step-title { font-size: .78rem; font-weight: 600; color: var(--muted); }
-.sec-step-val { font-size: .82rem; font-weight: 600; color: var(--ink); }
+.sec-step-val { font-size: .82rem; font-weight: 600; color: var(--ink); overflow-wrap: anywhere; word-break: break-word; }
 
 .sec-audit-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; }
 .sec-audit-header button { flex-shrink: 0; white-space: nowrap; }

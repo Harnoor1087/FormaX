@@ -1,8 +1,9 @@
 import re
 from typing import Tuple
 
-# Zero-width spaces and invisible control characters used in evasion
-INVISIBLE_CHARS_PATTERN = re.compile(r"[\u200B-\u200D\uFEFF\u00A0\u200E\u200F\u202A-\u202E]")
+# Zero-width spaces, soft hyphens, and invisible control characters used in evasion or PDF extraction
+INVISIBLE_CHARS_PATTERN = re.compile(r"[\u00AD\u200B-\u200D\u2060\uFEFF\u00A0\u200E\u200F\u202A-\u202E]")
+UNICODE_SPACES_PATTERN = re.compile(r"[\u2000-\u200A\u202F\u205F\u3000]")
 
 def normalize_text(raw_text: str) -> str:
     """
@@ -20,6 +21,7 @@ def normalize_text(raw_text: str) -> str:
     
     # Strip invisible zero-width and directional override characters
     text = INVISIBLE_CHARS_PATTERN.sub("", text)
+    text = UNICODE_SPACES_PATTERN.sub(" ", text)
     
     # Normalize line breaks
     text = re.sub(r"\r\n?", "\n", text)

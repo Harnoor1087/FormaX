@@ -15,6 +15,7 @@ from app.storage.token_store import TokenStore
 from app.api import routes, auth_routes, token_routes
 from app.security import api_auth
 from app.security.audit_logger import audit_logger
+from app.security.rate_limiter import rate_limiter
 from app.config import settings
 
 TEST_OPERATOR_TOKEN = "test-operator-token-" + ("o" * 40)
@@ -34,6 +35,7 @@ def disable_external_gemini(monkeypatch):
 
 @pytest.fixture
 def client(tmp_path, monkeypatch):
+    rate_limiter.reset()
     db_path = str(tmp_path / "test.sqlite3")
     audit_path = str(tmp_path / "audit.jsonl")
     monkeypatch.setattr(settings, "OPERATOR_API_TOKEN", TEST_OPERATOR_TOKEN)
