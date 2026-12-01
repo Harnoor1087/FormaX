@@ -14,6 +14,7 @@ from app.storage.user_store import UserStore
 from app.storage.token_store import TokenStore
 from app.api import routes, auth_routes, token_routes
 from app.security import api_auth
+from app.security.audit_logger import audit_logger
 from app.config import settings
 
 TEST_OPERATOR_TOKEN = "test-operator-token-" + ("o" * 40)
@@ -34,10 +35,16 @@ def disable_external_gemini(monkeypatch):
 @pytest.fixture
 def client(tmp_path, monkeypatch):
     db_path = str(tmp_path / "test.sqlite3")
+    audit_path = str(tmp_path / "audit.jsonl")
     monkeypatch.setattr(settings, "OPERATOR_API_TOKEN", TEST_OPERATOR_TOKEN)
     monkeypatch.setattr(settings, "REVIEWER_API_TOKEN", TEST_REVIEWER_TOKEN)
     monkeypatch.setattr(settings, "ADMIN_API_TOKEN", "")
     monkeypatch.setattr(routes, "generation_store", GenerationStore(db_path))
+
+    monkeypatch.setattr(audit_logger, "log_file", audit_path)
+    monkeypatch.setattr(audit_logger, "_db_path", tmp_path / "test.sqlite3")
+    audit_logger._initialize_db()
+    audit_logger.clear()
 
     isolated_users = UserStore(db_path)
     isolated_tokens = TokenStore(db_path)

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { OUTPUT_TYPES, PARAMS, DEFAULTS } from './options';
 import { extractText } from './extract';
-import { generate, identifyAccessToken, inspectSourceSecurity } from './api';
+import { generate, getQueueSummary, identifyAccessToken, inspectSourceSecurity } from './api';
 import Results from './Results.jsx';
 import History from './History.jsx';
 import TokenManager from './TokenManager.jsx';
@@ -55,6 +55,7 @@ export default function App({ onLogout, initialToken = '', initialIdentity = nul
   });
   const [authError, setAuthError] = useState('');
   const [connecting, setConnecting] = useState(false);
+  const [queueSummary, setQueueSummary] = useState(null);
 
   const role = MOCK ? 'reviewer' : identity?.role || null;
   const permissions = MOCK ? MOCK_PERMISSIONS : identity?.permissions || [];
@@ -63,6 +64,18 @@ export default function App({ onLogout, initialToken = '', initialIdentity = nul
   const canReadAudit = !MOCK && permissions.includes('audit:read');
   const canManageUsers = !MOCK && permissions.includes('users:manage');
   const canManageTokens = !MOCK && permissions.includes('tokens:manage');
+
+  async function refreshQueueSummary(tokenOverride = accessToken) {
+    if (MOCK || !tokenOverride) {
+      setQueueSummary(null);
+      return;
+    }
+    try {
+      setQueueSummary(await getQueueSummary(tokenOverride));
+    } catch {
+      /* ignore background badge errors */
+    }
+  }
 
   async function runSecurityScan(rawText = text, filename = file?.name || null) {
     const trimmed = (rawText || '').trim();
@@ -134,6 +147,12 @@ export default function App({ onLogout, initialToken = '', initialIdentity = nul
     }
   }, [initialToken]);
 
+  useEffect(() => {
+    if (!MOCK && accessToken && identity) {
+      refreshQueueSummary(accessToken);
+    }
+  }, [accessToken, identity]);
+
   async function connect(token) {
     setConnecting(true);
     setAuthError('');
@@ -199,11 +218,22 @@ export default function App({ onLogout, initialToken = '', initialIdentity = nul
         request_id: data.request_id || null,
         security: data.security || activeScan?.security || null,
         validation: data.validation || null,
+        sanitized_source: data.sanitized_source || activeScan?.sanitized_preview || trimmed,
+        missing_information: data.context_summary?.missing_information || [],
       });
+      refreshQueueSummary(accessToken);
     } catch (e) {
       setError(e.message);
     } finally {
       setLoading(false);
+    }
+  }
+
+  function applySuggestedOutputs(suggested = []) {
+    const validIds = new Set(OUTPUT_TYPES.map((o) => o.id));
+    const filtered = suggested.filter((id) => validIds.has(id));
+    if (filtered.length > 0) {
+      setTypes(filtered);
     }
   }
 
@@ -221,12 +251,18 @@ export default function App({ onLogout, initialToken = '', initialIdentity = nul
         authError={authError}
         connecting={connecting}
         mock={MOCK}
+        queueCount={(queueSummary?.pending_review_outputs || 0) + (queueSummary?.changes_requested_outputs || 0)}
       />
       <div className="main">
         <TopBar mock={MOCK} page={page} />
         <div className="content">
           {page === 'history' ? (
-            <History accessToken={accessToken} role={role} permissions={permissions} />
+            <History
+              accessToken={accessToken}
+              role={role}
+              permissions={permissions}
+              onQueueUpdated={() => refreshQueueSummary(accessToken)}
+            />
           ) : page === 'audit' && canReadAudit ? (
             <SecurityAudit accessToken={accessToken} />
           ) : page === 'users' && canManageUsers ? (
@@ -326,6 +362,7 @@ export default function App({ onLogout, initialToken = '', initialIdentity = nul
                 scanning={scanning}
                 error={scanError}
                 stale={Boolean(securityScan && text.trim() !== scannedTextSnapshot)}
+                onApplySuggestedOutputs={applySuggestedOutputs}
               />
 
               {outputs && (
@@ -340,7 +377,11 @@ export default function App({ onLogout, initialToken = '', initialIdentity = nul
                     outputs={outputs}
                     accessToken={accessToken}
                     canReview={canReview}
+                    canResubmit={canPipeline}
                     generationMode={generationMode}
+                    sourceText={generationMeta?.sanitized_source || ''}
+                    missingInformation={generationMeta?.missing_information || []}
+                    onOutputUpdated={() => refreshQueueSummary(accessToken)}
                   />
                 </>
               )}

@@ -53,6 +53,10 @@ class GenerationStore:
                     validation_json TEXT NOT NULL,
                     generation_mode TEXT,
                     review_status TEXT NOT NULL DEFAULT 'draft',
+                    review_note TEXT,
+                    reviewed_by_user_id TEXT,
+                    reviewed_by_username TEXT,
+                    previous_version_json TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     approved_at TEXT,
@@ -64,6 +68,7 @@ class GenerationStore:
                     generation_id TEXT NOT NULL REFERENCES generations(id) ON DELETE CASCADE,
                     output_id TEXT REFERENCES generation_outputs(id) ON DELETE SET NULL,
                     action TEXT NOT NULL,
+                    detail TEXT,
                     created_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS video_jobs (
@@ -111,6 +116,20 @@ class GenerationStore:
                 connection.execute("ALTER TABLE generation_outputs ADD COLUMN generation_mode TEXT")
             if "approved_by_user_id" not in output_columns:
                 connection.execute("ALTER TABLE generation_outputs ADD COLUMN approved_by_user_id TEXT")
+            if "review_note" not in output_columns:
+                connection.execute("ALTER TABLE generation_outputs ADD COLUMN review_note TEXT")
+            if "reviewed_by_user_id" not in output_columns:
+                connection.execute("ALTER TABLE generation_outputs ADD COLUMN reviewed_by_user_id TEXT")
+            if "reviewed_by_username" not in output_columns:
+                connection.execute("ALTER TABLE generation_outputs ADD COLUMN reviewed_by_username TEXT")
+            if "previous_version_json" not in output_columns:
+                connection.execute("ALTER TABLE generation_outputs ADD COLUMN previous_version_json TEXT")
+
+            event_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(generation_events)")
+            }
+            if "detail" not in event_columns:
+                connection.execute("ALTER TABLE generation_events ADD COLUMN detail TEXT")
 
             connection.execute(
                 """UPDATE video_jobs SET status = 'failed',
@@ -126,6 +145,8 @@ class GenerationStore:
 
     @staticmethod
     def _decode_output(row: sqlite3.Row) -> Dict[str, Any]:
+        keys = set(row.keys())
+        raw_prev = row["previous_version_json"] if "previous_version_json" in keys else None
         return {
             "output_id": row["id"],
             "generation_id": row["generation_id"],
@@ -137,6 +158,10 @@ class GenerationStore:
             "generation_mode": row["generation_mode"],
             "validation": json.loads(row["validation_json"]),
             "review_status": row["review_status"],
+            "review_note": row["review_note"] if "review_note" in keys else None,
+            "reviewed_by_user_id": row["reviewed_by_user_id"] if "reviewed_by_user_id" in keys else None,
+            "reviewed_by_username": row["reviewed_by_username"] if "reviewed_by_username" in keys else None,
+            "previous_version": json.loads(raw_prev) if raw_prev else None,
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
             "approved_at": row["approved_at"],
@@ -216,15 +241,100 @@ class GenerationStore:
         owner_user_id: Optional[str] = None,
         owner_token_id: Optional[str] = None,
         restrict_to_owner: bool = False,
+        review_status: Optional[str] = None,
+        search: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        query = """SELECT g.id, g.request_id, g.created_at, g.validation_json, g.generation_mode,
+        query = """SELECT g.id, g.request_id, g.created_at, g.context_json, g.validation_json, g.generation_mode,
                           g.created_by_user_id, g.created_by_username, g.created_by_token_id,
                           COUNT(o.id) AS output_count,
-                          SUM(CASE WHEN o.review_status = 'approved' THEN 1 ELSE 0 END) AS approved_count
+                          SUM(CASE WHEN o.review_status = 'draft' THEN 1 ELSE 0 END) AS draft_count,
+                          SUM(CASE WHEN o.review_status = 'changes_requested' THEN 1 ELSE 0 END) AS changes_requested_count,
+                          SUM(CASE WHEN o.review_status = 'approved' THEN 1 ELSE 0 END) AS approved_count,
+                          SUM(CASE WHEN o.review_status = 'rejected' THEN 1 ELSE 0 END) AS rejected_count
+                   FROM generations g
+                   LEFT JOIN generation_outputs o ON o.generation_id = g.id"""
+        where_clauses: List[str] = []
+        params: List[Any] = []
+
+        if restrict_to_owner:
+            if owner_user_id:
+                where_clauses.append("g.created_by_user_id = ?")
+                params.append(owner_user_id)
+            elif owner_token_id:
+                where_clauses.append("g.created_by_token_id = ?")
+                params.append(owner_token_id)
+            else:
+                where_clauses.append("g.created_by_user_id IS NULL AND g.created_by_token_id IS NULL")
+
+        if search and search.strip():
+            like = f"%{search.strip()}%"
+            where_clauses.append("(g.request_id LIKE ? OR g.context_json LIKE ? OR COALESCE(g.created_by_username, '') LIKE ?)")
+            params.extend([like, like, like])
+
+        if where_clauses:
+            query += " WHERE " + " AND ".join(where_clauses)
+
+        query += " GROUP BY g.id"
+
+        normalized_status = (review_status or "").strip().lower()
+        if normalized_status in {"pending", "draft"}:
+            query += " HAVING SUM(CASE WHEN o.review_status = 'draft' THEN 1 ELSE 0 END) > 0"
+        elif normalized_status == "changes_requested":
+            query += " HAVING SUM(CASE WHEN o.review_status = 'changes_requested' THEN 1 ELSE 0 END) > 0"
+        elif normalized_status == "approved":
+            query += " HAVING SUM(CASE WHEN o.review_status = 'approved' THEN 1 ELSE 0 END) > 0"
+        elif normalized_status == "rejected":
+            query += " HAVING SUM(CASE WHEN o.review_status = 'rejected' THEN 1 ELSE 0 END) > 0"
+
+        query += " ORDER BY g.created_at DESC LIMIT ? OFFSET ?"
+        params.extend([limit, offset])
+
+        with self._connect() as connection:
+            rows = connection.execute(query, params).fetchall()
+
+        items: List[Dict[str, Any]] = []
+        for row in rows:
+            topic = ""
+            try:
+                ctx = json.loads(row["context_json"])
+                topic = ctx.get("topic") or ""
+            except Exception:
+                topic = ""
+            items.append(
+                {
+                    "generation_id": row["id"],
+                    "request_id": row["request_id"],
+                    "created_at": row["created_at"],
+                    "topic": topic,
+                    "validation": json.loads(row["validation_json"]),
+                    "generation_mode": row["generation_mode"],
+                    "created_by_user_id": row["created_by_user_id"],
+                    "created_by_username": row["created_by_username"],
+                    "output_count": row["output_count"],
+                    "draft_count": row["draft_count"] or 0,
+                    "changes_requested_count": row["changes_requested_count"] or 0,
+                    "approved_count": row["approved_count"] or 0,
+                    "rejected_count": row["rejected_count"] or 0,
+                }
+            )
+        return items
+
+    def get_queue_summary(
+        self,
+        *,
+        owner_user_id: Optional[str] = None,
+        owner_token_id: Optional[str] = None,
+        restrict_to_owner: bool = False,
+    ) -> Dict[str, int]:
+        query = """SELECT
+                       COUNT(DISTINCT g.id) AS total_generations,
+                       SUM(CASE WHEN o.review_status = 'draft' THEN 1 ELSE 0 END) AS pending_review_outputs,
+                       SUM(CASE WHEN o.review_status = 'changes_requested' THEN 1 ELSE 0 END) AS changes_requested_outputs,
+                       SUM(CASE WHEN o.review_status = 'approved' THEN 1 ELSE 0 END) AS approved_outputs,
+                       SUM(CASE WHEN o.review_status = 'rejected' THEN 1 ELSE 0 END) AS rejected_outputs
                    FROM generations g
                    LEFT JOIN generation_outputs o ON o.generation_id = g.id"""
         params: List[Any] = []
-
         if restrict_to_owner:
             if owner_user_id:
                 query += " WHERE g.created_by_user_id = ?"
@@ -235,25 +345,15 @@ class GenerationStore:
             else:
                 query += " WHERE g.created_by_user_id IS NULL AND g.created_by_token_id IS NULL"
 
-        query += " GROUP BY g.id ORDER BY g.created_at DESC LIMIT ? OFFSET ?"
-        params.extend([limit, offset])
-
         with self._connect() as connection:
-            rows = connection.execute(query, params).fetchall()
-        return [
-            {
-                "generation_id": row["id"],
-                "request_id": row["request_id"],
-                "created_at": row["created_at"],
-                "validation": json.loads(row["validation_json"]),
-                "generation_mode": row["generation_mode"],
-                "created_by_user_id": row["created_by_user_id"],
-                "created_by_username": row["created_by_username"],
-                "output_count": row["output_count"],
-                "approved_count": row["approved_count"] or 0,
-            }
-            for row in rows
-        ]
+            row = connection.execute(query, params).fetchone()
+        return {
+            "total_generations": int(row["total_generations"] or 0) if row else 0,
+            "pending_review_outputs": int(row["pending_review_outputs"] or 0) if row else 0,
+            "changes_requested_outputs": int(row["changes_requested_outputs"] or 0) if row else 0,
+            "approved_outputs": int(row["approved_outputs"] or 0) if row else 0,
+            "rejected_outputs": int(row["rejected_outputs"] or 0) if row else 0,
+        }
 
     def get_generation(self, generation_id: str) -> Optional[Dict[str, Any]]:
         with self._connect() as connection:
@@ -267,7 +367,7 @@ class GenerationStore:
                 (generation_id,),
             ).fetchall()
             event_rows = connection.execute(
-                """SELECT output_id, action, created_at FROM generation_events
+                """SELECT output_id, action, detail, created_at FROM generation_events
                    WHERE generation_id = ? ORDER BY id""",
                 (generation_id,),
             ).fetchall()
@@ -284,7 +384,12 @@ class GenerationStore:
             "created_by_token_id": generation["created_by_token_id"],
             "outputs": [self._decode_output(row) for row in output_rows],
             "events": [
-                {"output_id": row["output_id"], "action": row["action"], "created_at": row["created_at"]}
+                {
+                    "output_id": row["output_id"],
+                    "action": row["action"],
+                    "detail": row["detail"],
+                    "created_at": row["created_at"],
+                }
                 for row in event_rows
             ],
         }
@@ -301,19 +406,35 @@ class GenerationStore:
         output_id: str,
         output: GenerateOutputItem,
         validation: OutputValidation,
+        *,
+        editor_username: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         now = _utc_now()
         with self._connect() as connection:
             row = connection.execute(
-                "SELECT generation_id FROM generation_outputs WHERE id = ?", (output_id,)
+                """SELECT generation_id, title, summary, key_points_json, body, review_status, updated_at
+                   FROM generation_outputs WHERE id = ?""",
+                (output_id,),
             ).fetchone()
             if row is None:
                 return None
+            previous_snapshot = json.dumps(
+                {
+                    "title": row["title"],
+                    "summary": row["summary"],
+                    "key_points": json.loads(row["key_points_json"]),
+                    "body": row["body"],
+                    "review_status": row["review_status"],
+                    "updated_at": row["updated_at"],
+                },
+                ensure_ascii=False,
+            )
             connection.execute(
                 """UPDATE generation_outputs
                    SET title = ?, summary = ?, key_points_json = ?, body = ?,
-                       validation_json = ?, review_status = 'draft', approved_at = NULL,
-                       approved_by_user_id = NULL, updated_at = ?
+                       validation_json = ?, review_status = 'draft', review_note = NULL,
+                       approved_at = NULL, approved_by_user_id = NULL,
+                       previous_version_json = ?, updated_at = ?
                    WHERE id = ?""",
                 (
                     output.title,
@@ -321,6 +442,7 @@ class GenerationStore:
                     json.dumps(output.key_points, ensure_ascii=False),
                     output.body,
                     validation.model_dump_json(),
+                    previous_snapshot,
                     now,
                     output_id,
                 ),
@@ -332,10 +454,11 @@ class GenerationStore:
                    WHERE output_id = ? AND status IN ('starting', 'processing', 'downloading', 'completed')""",
                 (now, output_id),
             )
+            detail = f"Edited by @{editor_username}" if editor_username else None
             connection.execute(
                 """INSERT INTO generation_events
-                   (generation_id, output_id, action, created_at) VALUES (?, ?, 'edited', ?)""",
-                (row["generation_id"], output_id, now),
+                   (generation_id, output_id, action, detail, created_at) VALUES (?, ?, 'edited', ?, ?)""",
+                (row["generation_id"], output_id, detail, now),
             )
         return self.get_output(output_id)
 
@@ -343,6 +466,7 @@ class GenerationStore:
         self,
         output_id: str,
         approved_by_user_id: Optional[str] = None,
+        approved_by_username: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         now = _utc_now()
         with self._connect() as connection:
@@ -353,16 +477,86 @@ class GenerationStore:
                 return None
             connection.execute(
                 """UPDATE generation_outputs
-                   SET review_status = 'approved', approved_at = ?, approved_by_user_id = ?, updated_at = ?
+                   SET review_status = 'approved', review_note = NULL,
+                       approved_at = ?, approved_by_user_id = ?,
+                       reviewed_by_user_id = ?, reviewed_by_username = ?, updated_at = ?
                    WHERE id = ?""",
-                (now, approved_by_user_id, now, output_id),
+                (now, approved_by_user_id, approved_by_user_id, approved_by_username, now, output_id),
+            )
+            detail = f"Approved by @{approved_by_username}" if approved_by_username else None
+            connection.execute(
+                """INSERT INTO generation_events
+                   (generation_id, output_id, action, detail, created_at) VALUES (?, ?, 'approved', ?, ?)""",
+                (row["generation_id"], output_id, detail, now),
+            )
+        return self.get_output(output_id)
+
+    def _set_review_outcome(
+        self,
+        output_id: str,
+        review_status: str,
+        note: str,
+        reviewer_user_id: Optional[str] = None,
+        reviewer_username: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        now = _utc_now()
+        cleaned_note = note.strip()
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT generation_id FROM generation_outputs WHERE id = ?", (output_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            connection.execute(
+                """UPDATE generation_outputs
+                   SET review_status = ?, review_note = ?, approved_at = NULL, approved_by_user_id = NULL,
+                       reviewed_by_user_id = ?, reviewed_by_username = ?, updated_at = ?
+                   WHERE id = ?""",
+                (review_status, cleaned_note, reviewer_user_id, reviewer_username, now, output_id),
+            )
+            connection.execute(
+                """UPDATE video_jobs SET status = 'stale',
+                   error = 'Review status changed; approve the draft before rendering video.',
+                   updated_at = ?
+                   WHERE output_id = ? AND status IN ('starting', 'processing', 'downloading', 'completed')""",
+                (now, output_id),
             )
             connection.execute(
                 """INSERT INTO generation_events
-                   (generation_id, output_id, action, created_at) VALUES (?, ?, 'approved', ?)""",
-                (row["generation_id"], output_id, now),
+                   (generation_id, output_id, action, detail, created_at) VALUES (?, ?, ?, ?, ?)""",
+                (row["generation_id"], output_id, review_status, cleaned_note, now),
             )
         return self.get_output(output_id)
+
+    def request_changes(
+        self,
+        output_id: str,
+        note: str,
+        reviewer_user_id: Optional[str] = None,
+        reviewer_username: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        return self._set_review_outcome(
+            output_id,
+            "changes_requested",
+            note,
+            reviewer_user_id=reviewer_user_id,
+            reviewer_username=reviewer_username,
+        )
+
+    def reject_output(
+        self,
+        output_id: str,
+        note: str,
+        reviewer_user_id: Optional[str] = None,
+        reviewer_username: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        return self._set_review_outcome(
+            output_id,
+            "rejected",
+            note,
+            reviewer_user_id=reviewer_user_id,
+            reviewer_username=reviewer_username,
+        )
 
     def record_export(self, output_id: str) -> Optional[Dict[str, Any]]:
         now = _utc_now()

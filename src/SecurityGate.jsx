@@ -35,7 +35,39 @@ function decisionMeta(decision) {
   };
 }
 
-export function SecurityGatePanel({ scan, scanning, error, stale = false }) {
+function renderHighlightedPreview(text, signalMatches = [], redactionTokens = []) {
+  const source = String(text || '');
+  if (!source) return null;
+
+  const piiSet = new Set(redactionTokens.filter(Boolean));
+  const injList = signalMatches.filter(Boolean);
+  const terms = [...piiSet, ...injList].sort((a, b) => b.length - a.length);
+  if (!terms.length) return source;
+
+  const escaped = terms.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const regex = new RegExp(`(${escaped.join('|')})`, 'gi');
+  const parts = source.split(regex);
+
+  return parts.map((part, idx) => {
+    if (!part) return null;
+    if (piiSet.has(part)) {
+      return <mark key={idx} className="hl-pii" title="Redacted PII / secret placeholder">{part}</mark>;
+    }
+    const isInj = injList.some((m) => m.toLowerCase() === part.toLowerCase());
+    if (isInj) {
+      return <mark key={idx} className="hl-inj" title="Matched injection pattern">{part}</mark>;
+    }
+    return <span key={idx}>{part}</span>;
+  });
+}
+
+export function SecurityGatePanel({
+  scan,
+  scanning,
+  error,
+  stale = false,
+  onApplySuggestedOutputs = null,
+}) {
   const [showSanitized, setShowSanitized] = useState(false);
 
   if (!scanning && !scan && !error) return null;
@@ -77,6 +109,9 @@ export function SecurityGatePanel({ scan, scanning, error, stale = false }) {
   const riskPct = Math.min(100, Math.max(0, Math.round(riskScore * 100)));
   const redactedEntries = Object.entries(scan.redacted_counts || {});
   const signals = sec.detected_signals || [];
+  const signalMatches = scan.signal_matches || [];
+  const redactionTokens = scan.redaction_tokens || [];
+  const suggestedOutputs = scan.suggested_outputs || [];
   const thresholds = scan.policy_thresholds || { review_threshold: 0.4, block_threshold: 0.8 };
 
   return (
@@ -169,15 +204,30 @@ export function SecurityGatePanel({ scan, scanning, error, stale = false }) {
         >
           {showSanitized ? 'Hide sanitized text sent to AI' : 'Show sanitized text sent to AI'}
         </button>
+
+        {suggestedOutputs.length > 0 && onApplySuggestedOutputs && decision !== 'block' && (
+          <button
+            type="button"
+            className="ghost sec-suggest-btn"
+            onClick={() => onApplySuggestedOutputs(suggestedOutputs)}
+          >
+            Apply recommended formats ({suggestedOutputs.map((s) => s.replace('_', ' ')).join(', ')})
+          </button>
+        )}
       </div>
 
       {showSanitized && (
         <div className="sec-preview">
           <div className="sec-preview-head">
-            <span>Sanitized payload preview ({(scan.sanitized_length || 0).toLocaleString()} chars)</span>
+            <span>
+              Sanitized payload preview ({(scan.sanitized_length || 0).toLocaleString()} chars)
+              {(redactionTokens.length > 0 || signalMatches.length > 0) && ' · Highlights shown'}
+            </span>
             <span className="mono">{scan.sandbox_tag || '<untrusted_source_content>'}</span>
           </div>
-          <pre>{scan.sanitized_preview || ''}</pre>
+          <pre>
+            {renderHighlightedPreview(scan.sanitized_preview || '', signalMatches, redactionTokens)}
+          </pre>
         </div>
       )}
     </section>

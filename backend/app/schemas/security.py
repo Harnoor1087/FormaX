@@ -65,6 +65,8 @@ class SecurityInspectResponse(BaseModel):
     sanitized_preview: str
     redacted_counts: Dict[str, int] = Field(default_factory=dict)
     total_redactions: int = Field(default=0, ge=0)
+    signal_matches: List[str] = Field(default_factory=list)
+    redaction_tokens: List[str] = Field(default_factory=list)
     content_type: str
     domain: str
     suggested_outputs: List[str] = Field(default_factory=list)

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { getSecurityAuditTrail } from './api';
+import { exportSecurityAudit, getSecurityAuditTrail } from './api';
 
 const FILTERS = [
   { id: 'all', label: 'All Events' },
@@ -10,7 +10,9 @@ const FILTERS = [
 
 export default function SecurityAudit({ accessToken }) {
   const [events, setEvents] = useState([]);
+  const [integrity, setIntegrity] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [exporting, setExporting] = useState('');
   const [error, setError] = useState('');
   const [filter, setFilter] = useState('all');
   const [query, setQuery] = useState('');
@@ -18,6 +20,7 @@ export default function SecurityAudit({ accessToken }) {
   async function loadAudit() {
     if (!accessToken) {
       setEvents([]);
+      setIntegrity(null);
       setLoading(false);
       return;
     }
@@ -27,10 +30,30 @@ export default function SecurityAudit({ accessToken }) {
       const data = await getSecurityAuditTrail(100, accessToken);
       const list = Array.isArray(data?.events) ? [...data.events].reverse() : [];
       setEvents(list);
+      setIntegrity(data?.integrity || null);
     } catch (err) {
       setError(err.message);
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function handleExport(format) {
+    if (!accessToken) return;
+    setExporting(format);
+    setError('');
+    try {
+      const { blob, filename } = await exportSecurityAudit(format, accessToken);
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = filename;
+      anchor.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setExporting('');
     }
   }
 
@@ -73,18 +96,41 @@ export default function SecurityAudit({ accessToken }) {
     });
   }, [events, filter, query]);
 
+  const chainOk = integrity ? integrity.valid : true;
+  const shortHead = integrity?.head_hash && integrity.head_hash !== 'GENESIS'
+    ? integrity.head_hash.slice(0, 10)
+    : 'GENESIS';
+
   return (
     <section className="sec-audit">
       <header className="top sec-audit-header">
         <div>
           <h1>Security Audit Trail</h1>
           <p>
-            Immutable record of input validations, PII redactions, and prompt-injection decisions without storing raw secrets.
+            Persistent, SHA-256 hash-chained record of validations, PII redactions, and prompt-injection decisions without storing raw secrets.
           </p>
         </div>
-        <button type="button" className="ghost" onClick={loadAudit} disabled={loading}>
-          {loading ? 'Refreshing…' : 'Refresh'}
-        </button>
+        <div className="sec-audit-actions">
+          <button
+            type="button"
+            className="ghost"
+            onClick={() => handleExport('csv')}
+            disabled={loading || Boolean(exporting) || !accessToken}
+          >
+            {exporting === 'csv' ? 'Exporting…' : 'Export CSV'}
+          </button>
+          <button
+            type="button"
+            className="ghost"
+            onClick={() => handleExport('json')}
+            disabled={loading || Boolean(exporting) || !accessToken}
+          >
+            {exporting === 'json' ? 'Exporting…' : 'Export JSON'}
+          </button>
+          <button type="button" className="ghost" onClick={loadAudit} disabled={loading}>
+            {loading ? 'Refreshing…' : 'Refresh'}
+          </button>
+        </div>
       </header>
 
       <div className="audit-kpis" aria-label="Audit summary">
@@ -105,8 +151,10 @@ export default function SecurityAudit({ accessToken }) {
           <strong className="mono tabular bad">{counts.block}</strong>
         </div>
         <div className="audit-kpi">
-          <span>PII Redacted Runs</span>
-          <strong className="mono tabular">{counts.piiEvents}</strong>
+          <span>Chain Integrity</span>
+          <strong className={`mono ${chainOk ? 'ok-text' : 'bad'}`} style={{ fontSize: '.95rem' }}>
+            {integrity ? (chainOk ? `Verified · ${shortHead}` : 'Tampered!') : `${counts.piiEvents} PII`}
+          </strong>
         </div>
       </div>
 

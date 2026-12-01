@@ -1,17 +1,28 @@
 import { useEffect, useState } from 'react';
 import { OUTPUT_TYPES } from './options';
+import TraceabilityDrawer from './TraceabilityDrawer.jsx';
 import {
   approveOutput,
+  downloadSubtitlesSrt,
   exportPresentationPptx,
   fetchVideoDownload,
   getOutputVideoJob,
   getVideoJob,
   recordExport,
+  rejectOutput,
+  requestOutputChanges,
   startVideoGeneration,
   updateOutput,
 } from './api';
 
 const labelOf = (id) => OUTPUT_TYPES.find((o) => o.id === id)?.label ?? id;
+
+function statusBadge(status) {
+  if (status === 'approved') return { label: 'Approved', cls: ' ok' };
+  if (status === 'changes_requested') return { label: 'Changes Requested', cls: ' warn' };
+  if (status === 'rejected') return { label: 'Rejected', cls: ' bad' };
+  return { label: 'Draft', cls: '' };
+}
 
 function toText(o) {
   const points = (o.key_points || []).filter(Boolean).map((p) => `• ${p}`);
@@ -41,20 +52,40 @@ function download(name, content) {
   URL.revokeObjectURL(url);
 }
 
-function Card({ initial, accessToken, canReview }) {
+function Card({
+  initial,
+  accessToken,
+  canReview,
+  canResubmit = false,
+  sourceText = '',
+  missingInformation = [],
+  onOutputUpdated = null,
+}) {
   const [o, setO] = useState(initial);
   const [editing, setEditing] = useState(false);
-  const [approved, setApproved] = useState(initial.review_status === 'approved');
   const [saving, setSaving] = useState(false);
   const [exportingPptx, setExportingPptx] = useState(false);
+  const [exportingSrt, setExportingSrt] = useState(false);
   const [error, setError] = useState('');
+  const [drawerMode, setDrawerMode] = useState(null); // null | 'traceability' | 'diff'
+  const [reviewAction, setReviewAction] = useState(null); // null | 'changes_requested' | 'rejected'
+  const [reviewNoteInput, setReviewNoteInput] = useState('');
+  const [submittingReview, setSubmittingReview] = useState(false);
   const [videoJob, setVideoJob] = useState(null);
   const [videoError, setVideoError] = useState('');
   const [videoPollError, setVideoPollError] = useState('');
   const [videoUrl, setVideoUrl] = useState('');
+
+  useEffect(() => {
+    setO(initial);
+  }, [initial]);
+
+  const approved = o.review_status === 'approved';
+  const canEditThisCard = canReview || (canResubmit && o.review_status === 'changes_requested');
+  const badge = statusBadge(o.review_status);
+
   const set = (k, v) => {
-    setO({ ...o, [k]: v });
-    setApproved(false);
+    setO({ ...o, [k]: v, review_status: 'draft' });
     setVideoJob(null);
     setVideoError('');
     setVideoPollError('');
@@ -129,6 +160,7 @@ function Card({ initial, accessToken, canReview }) {
           body: o.body,
         }, accessToken);
         setO(updated);
+        onOutputUpdated?.(updated);
       } catch (err) {
         setError(err.message);
         setSaving(false);
@@ -142,10 +174,36 @@ function Card({ initial, accessToken, canReview }) {
   async function approve() {
     setError('');
     try {
-      if (o.output_id) await approveOutput(o.output_id, accessToken);
-      setApproved(true);
+      const updated = o.output_id ? await approveOutput(o.output_id, accessToken) : { ...o, review_status: 'approved' };
+      setO(updated);
+      setReviewAction(null);
+      onOutputUpdated?.(updated);
     } catch (err) {
       setError(err.message);
+    }
+  }
+
+  async function submitReviewNote(e) {
+    e.preventDefault();
+    const trimmed = reviewNoteInput.trim();
+    if (trimmed.length < 3) {
+      setError('Enter at least 3 characters explaining your review decision.');
+      return;
+    }
+    setSubmittingReview(true);
+    setError('');
+    try {
+      const updated = reviewAction === 'rejected'
+        ? await rejectOutput(o.output_id, trimmed, accessToken)
+        : await requestOutputChanges(o.output_id, trimmed, accessToken);
+      setO(updated);
+      setReviewAction(null);
+      setReviewNoteInput('');
+      onOutputUpdated?.(updated);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setSubmittingReview(false);
     }
   }
 
@@ -189,15 +247,61 @@ function Card({ initial, accessToken, canReview }) {
     }
   }
 
+  async function exportSrt() {
+    setError('');
+    setExportingSrt(true);
+    try {
+      const { blob, filename } = await downloadSubtitlesSrt(o.output_id, accessToken);
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = filename;
+      anchor.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setExportingSrt(false);
+    }
+  }
+
   return (
     <article className="out">
       <header>
         <h3>{labelOf(o.output_type)}</h3>
         <div className="out-tags">
+          {sourceText && (
+            <button
+              type="button"
+              className="link tiny-link"
+              onClick={() => setDrawerMode((m) => (m === 'traceability' ? null : 'traceability'))}
+            >
+              {drawerMode === 'traceability' ? 'Hide traceability' : 'Source & traceability'}
+            </button>
+          )}
+          {o.previous_version && (
+            <button
+              type="button"
+              className="link tiny-link"
+              onClick={() => setDrawerMode((m) => (m === 'diff' ? null : 'diff'))}
+            >
+              {drawerMode === 'diff' ? 'Hide diff' : 'Edit diff'}
+            </button>
+          )}
           {o.generation_mode === 'template_fallback' && <span className="tag fallback">Template fallback</span>}
-          <span className={`tag${approved ? ' ok' : ''}`}>{approved ? 'Approved' : 'Draft'}</span>
+          <span className={`tag${badge.cls}`}>{badge.label}</span>
         </div>
       </header>
+
+      {o.review_note && (
+        <div className={`review-feedback ${o.review_status === 'rejected' ? 'bad' : 'warn'}`} role="note">
+          <strong>
+            {o.review_status === 'rejected' ? 'Rejected' : 'Changes requested'}
+            {o.reviewed_by_username ? ` by @${o.reviewed_by_username}` : ''}:
+          </strong>{' '}
+          <span>{o.review_note}</span>
+        </div>
+      )}
 
       {editing ? (
         <div className="edit">
@@ -217,6 +321,16 @@ function Card({ initial, accessToken, canReview }) {
         </div>
       )}
 
+      {drawerMode && (
+        <TraceabilityDrawer
+          mode={drawerMode}
+          output={o}
+          sourceText={sourceText}
+          missingInformation={missingInformation}
+          onClose={() => setDrawerMode(null)}
+        />
+      )}
+
       {o.validation && (
         <div className="validation" aria-label="Output validation">
           <span className={o.validation.schema_valid ? 'valid' : 'invalid'}>
@@ -232,31 +346,72 @@ function Card({ initial, accessToken, canReview }) {
       )}
       {error && <p className="err" role="alert">{error}</p>}
 
+      {reviewAction && (
+        <form className="review-note-box" onSubmit={submitReviewNote}>
+          <label className="field" htmlFor={`note-${o.output_id}`}>
+            {reviewAction === 'rejected' ? 'Rejection reason (sent to operator)' : 'Requested revisions (sent to operator)'}
+          </label>
+          <textarea
+            id={`note-${o.output_id}`}
+            rows={2}
+            value={reviewNoteInput}
+            onChange={(e) => setReviewNoteInput(e.target.value)}
+            placeholder="Describe what needs to be corrected or why this draft is rejected…"
+          />
+          <div className="review-note-actions">
+            <button type="submit" disabled={submittingReview}>
+              {submittingReview
+                ? 'Saving…'
+                : reviewAction === 'rejected'
+                  ? 'Confirm rejection'
+                  : 'Send back for revision'}
+            </button>
+            <button
+              type="button"
+              className="ghost"
+              onClick={() => { setReviewAction(null); setReviewNoteInput(''); }}
+            >
+              Cancel
+            </button>
+          </div>
+        </form>
+      )}
+
       {o.output_type === 'video_package' && o.output_id && canReview && (
         <section className="video-render" aria-label="Video rendering">
           <div>
-            <strong>Optional MP4 video</strong>
+            <strong>MP4 video &amp; subtitles</strong>
             <p className="note">
-              This draft is a script and storyboard, not a video file. After approval, Veo can render
-              one 8-second 720p landscape MP4 with audio. Rendering requires available Google Veo
-              quota and may take a few minutes.
+              This draft is a script and storyboard. After approval, render an MP4 clip (with offline narration
+              or Google Veo) and export aligned .srt subtitles.
             </p>
           </div>
-          <button
-            className="ghost"
-            disabled={!approved || ['starting', 'processing', 'downloading', 'completed'].includes(videoJob?.status)}
-            onClick={renderVideo}
-          >
-            {videoJob?.status === 'completed'
-              ? 'MP4 ready'
-              : ['starting', 'processing', 'downloading'].includes(videoJob?.status)
-                ? 'Rendering…'
-                : videoJob?.status === 'stale' || videoJob?.status === 'failed'
-                  ? 'Render MP4 again'
-                  : 'Render 8-second MP4'}
-          </button>
-          {!approved && <p className="note">Approve this video brief before rendering.</p>}
-          {videoJob?.status === 'processing' && <p role="status">Veo is rendering your clip…</p>}
+          <div className="video-btn-row">
+            <button
+              className="ghost"
+              disabled={!approved || ['starting', 'processing', 'downloading', 'completed'].includes(videoJob?.status)}
+              onClick={renderVideo}
+            >
+              {videoJob?.status === 'completed'
+                ? 'MP4 ready'
+                : ['starting', 'processing', 'downloading'].includes(videoJob?.status)
+                  ? 'Rendering…'
+                  : videoJob?.status === 'stale' || videoJob?.status === 'failed'
+                    ? 'Render MP4 again'
+                    : 'Render MP4'}
+            </button>
+            <button
+              type="button"
+              className="ghost"
+              disabled={!approved || exportingSrt}
+              title={approved ? 'Download aligned .srt subtitles' : 'Approve this video brief before exporting subtitles'}
+              onClick={exportSrt}
+            >
+              {exportingSrt ? 'Preparing .SRT…' : 'Download .SRT Subtitles'}
+            </button>
+          </div>
+          {!approved && <p className="note">Approve this video brief before rendering or exporting subtitles.</p>}
+          {videoJob?.status === 'processing' && <p role="status">Rendering your clip…</p>}
           {videoJob?.status === 'downloading' && <p role="status">Saving the generated MP4…</p>}
           {videoJob?.status === 'failed' && <p className="err" role="alert">{videoJob.error}</p>}
           {videoJob?.status === 'stale' && <p className="note">The brief changed after this render. Approve the revised brief to generate a new clip.</p>}
@@ -279,10 +434,42 @@ function Card({ initial, accessToken, canReview }) {
       )}
 
       <footer>
-        <button className="ghost" disabled={saving || !canReview} onClick={() => (editing ? finishEditing() : setEditing(true))}>
-          {saving ? 'Saving…' : editing ? 'Save changes' : 'Edit'}
+        <button
+          className="ghost"
+          disabled={saving || !canEditThisCard}
+          onClick={() => (editing ? finishEditing() : setEditing(true))}
+        >
+          {saving
+            ? 'Saving…'
+            : editing
+              ? (canReview ? 'Save changes' : 'Save & Resubmit')
+              : (!canReview && o.review_status === 'changes_requested' ? 'Revise & Resubmit' : 'Edit')}
         </button>
-        <button className="ghost" disabled={!canReview || editing || approved} onClick={approve}>Approve</button>
+        {canReview && (
+          <>
+            <button className="ghost" disabled={editing || approved} onClick={approve}>Approve</button>
+            {o.output_id && (
+              <>
+                <button
+                  type="button"
+                  className="ghost"
+                  disabled={editing}
+                  onClick={() => setReviewAction((a) => (a === 'changes_requested' ? null : 'changes_requested'))}
+                >
+                  Request Changes
+                </button>
+                <button
+                  type="button"
+                  className="ghost danger-ghost"
+                  disabled={editing || o.review_status === 'rejected'}
+                  onClick={() => setReviewAction((a) => (a === 'rejected' ? null : 'rejected'))}
+                >
+                  Reject
+                </button>
+              </>
+            )}
+          </>
+        )}
         <div className="export-actions" aria-label="Export formats">
           {o.output_type === 'presentation' && (
             <button
@@ -302,23 +489,53 @@ function Card({ initial, accessToken, canReview }) {
   );
 }
 
-export default function Results({ outputs, accessToken = '', canReview = true, generationMode = '' }) {
+export default function Results({
+  outputs,
+  accessToken = '',
+  canReview = true,
+  canResubmit = false,
+  generationMode = '',
+  sourceText = '',
+  missingInformation = [],
+  onOutputUpdated = null,
+}) {
   return (
     <section className="results" aria-labelledby="res-h">
       <h2 id="res-h">Review drafts</h2>
       <p className="note">
         {generationMode === 'gemini'
-          ? 'AI-assisted draft. Review all claims before approval; nothing is published automatically.'
+          ? 'AI-assisted draft (Gemini). Review all claims before approval; nothing is published automatically.'
+          : generationMode === 'local_llm'
+              ? 'Local AI-assisted draft (Ollama). Review all claims before approval; nothing leaves your network automatically.'
           : generationMode === 'template_fallback'
               ? 'Gemini is temporarily busy. Template drafts are English and may only partially reflect tone, objective, or detail settings; review them before approval.'
           : generationMode === 'template'
-              ? 'Template draft (Gemini is not configured). Templates are English and may only partially reflect tone, objective, or detail settings; review and edit before approval.'
+              ? 'Template draft (no AI provider configured). Templates are English and may only partially reflect tone, objective, or detail settings; review and edit before approval.'
             : generationMode === 'mixed'
-                ? 'Some drafts use Gemini and others use English templates, which may only partially reflect tone, objective, or detail settings. Review all claims before approval.'
+                ? 'Some drafts use AI and others use English templates, which may only partially reflect tone, objective, or detail settings. Review all claims before approval.'
             : 'Demo data only. Nothing is published automatically.'}
       </p>
+
+      {missingInformation?.length > 0 && (
+        <div className="missing-banner" role="region" aria-label="Missing source information">
+          <strong>Missing source details flagged before review:</strong>
+          <ul>
+            {missingInformation.map((item, idx) => <li key={idx}>{item}</li>)}
+          </ul>
+        </div>
+      )}
+
       <div className="outs">{outputs.map((o, i) => (
-        <Card key={o.output_id || `${o.output_type}-${i}`} initial={o} accessToken={accessToken} canReview={canReview} />
+        <Card
+          key={o.output_id || `${o.output_type}-${i}`}
+          initial={o}
+          accessToken={accessToken}
+          canReview={canReview}
+          canResubmit={canResubmit}
+          sourceText={sourceText}
+          missingInformation={missingInformation}
+          onOutputUpdated={onOutputUpdated}
+        />
       ))}</div>
     </section>
   );

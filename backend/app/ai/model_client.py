@@ -139,6 +139,10 @@ class ModelClient:
 
         with sem:
             if settings.LOCAL_LLM_RUNTIME == "ollama":
+                for suffix in ("/api/chat", "/api", "/v1"):
+                    if base_url.endswith(suffix):
+                        base_url = base_url[: -len(suffix)]
+                        break
                 payload = {
                     "model": settings.LOCAL_LLM_MODEL,
                     "messages": [{"role": "user", "content": prompt}],
@@ -155,6 +159,10 @@ class ModelClient:
                 raw_text = (data.get("message") or {}).get("content", "")
                 return _clean_json_text(raw_text)
 
+            for suffix in ("/v1/chat/completions", "/v1"):
+                if base_url.endswith(suffix):
+                    base_url = base_url[: -len(suffix)]
+                    break
             payload = {
                 "model": settings.LOCAL_LLM_MODEL,
                 "messages": [{"role": "user", "content": prompt}],

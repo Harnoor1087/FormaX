@@ -88,7 +88,7 @@ class ContentGenerator:
             )
         except RuntimeError as exc:
             if getattr(exc.__cause__, "code", None) not in {429, 503}:
-                raise
+                raise LanguageGenerationUnavailable(str(exc)) from exc
             if language != "English":
                 raise LanguageGenerationUnavailable(
                     f"AI provider is temporarily unavailable for the requested {language} draft. "
@@ -98,14 +98,56 @@ class ContentGenerator:
                 update={"generation_mode": "template_fallback"}
             )
 
-        response["output_type"] = output_type.value
-        output = GenerateOutputItem.model_validate(response)
+        normalized = self._coerce_output_payload(response, context, output_type)
+        output = GenerateOutputItem.model_validate(normalized)
         if not self._uses_requested_script(output, language):
             raise LanguageGenerationUnavailable(
                 f"AI provider did not return the requested {language} script. "
                 "No draft was saved; retry generation."
             )
         return output.model_copy(update={"generation_mode": target_mode})
+
+    @staticmethod
+    def _coerce_output_payload(
+        raw: dict,
+        context: StructuredContext,
+        output_type: OutputType,
+    ) -> dict:
+        def _as_text(val) -> str:
+            if val is None:
+                return ""
+            if isinstance(val, str):
+                return val.strip()
+            if isinstance(val, list):
+                return "\n".join(_as_text(item) for item in val if item is not None).strip()
+            if isinstance(val, dict):
+                lines = []
+                for k, v in val.items():
+                    rendered = _as_text(v)
+                    if rendered:
+                        lines.append(f"{k}: {rendered}" if not rendered.startswith(f"{k}:") else rendered)
+                return "\n".join(lines).strip()
+            return str(val).strip()
+
+        raw_points = raw.get("key_points")
+        if isinstance(raw_points, str):
+            points = [p.strip("-• \t") for p in raw_points.splitlines() if p.strip()]
+        elif isinstance(raw_points, list):
+            points = [_as_text(p) for p in raw_points if _as_text(p)]
+        else:
+            points = list(context.key_facts[:4])
+
+        title = _as_text(raw.get("title")) or f"{output_type.value.replace('_', ' ').title()}: {context.topic}"
+        summary = _as_text(raw.get("summary")) or (points[0] if points else context.topic)
+        body = _as_text(raw.get("body")) or "\n".join(points) or summary
+
+        return {
+            "output_type": output_type.value,
+            "title": title,
+            "summary": summary,
+            "key_points": points,
+            "body": body,
+        }
 
     @staticmethod
     def _uses_requested_script(output: GenerateOutputItem, language: str) -> bool:

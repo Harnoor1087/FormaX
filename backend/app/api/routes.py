@@ -1,12 +1,14 @@
+import csv
+import json
 import uuid
 import logging
 import sqlite3
 import re
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 from fastapi import APIRouter, HTTPException, status, Request, Depends, Query
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from pptx import Presentation
 from pptx.dml.color import RGBColor
 from pptx.enum.shapes import MSO_SHAPE
@@ -19,6 +21,7 @@ from ..schemas.response import (
     GenerateResponse,
     GenerateOutputItem,
     GenerateOutputUpdate,
+    GenerationReviewNoteRequest,
     OutputValidation,
 )
 from ..schemas.context import StructuredContext, GenerationParameters
@@ -31,7 +34,7 @@ from ..security.input_validator import normalize_text, validate_source_input
 from ..security.injection_detector import InjectionDetector
 from ..security.security_policy import evaluate_security_policy
 from ..security.rate_limiter import rate_limit_dependency
-from ..security.sensitive_data_filter import sensitive_filter
+from ..security.sensitive_data_filter import PII_PATTERNS, sensitive_filter
 from ..security.audit_logger import audit_logger
 from ..security.api_auth import AuthContext, get_auth_context, require_permission
 from ..security.rbac import Permission
@@ -41,7 +44,7 @@ from ..ingestion.transcript_normalizer import clean_transcript, parse_speaker_se
 from ..ingestion.content_classifier import classify_content_type, ContentTypeResult
 from ..ai.context_analyzer import ContextAnalyzer
 from ..ai.content_generator import content_generator
-from ..ai.local_video import render_local_mp4
+from ..ai.local_video import build_srt_subtitles, render_local_mp4
 from ..ai.veo_video import build_video_prompt, veo_video_generator
 from ..routing.format_router import default_router
 from ..generators.validation import validate_output, validate_outputs
@@ -307,12 +310,21 @@ def _resolved_video_provider() -> str:
 @router.get("/health", tags=["System"])
 def health_check():
     """Health status and diagnostic endpoint."""
+    active_provider = content_generator.model_client.active_provider()
     return {
         "status": "healthy",
         "service": "FormaX AI Backend",
         "role": "AI Pipeline, Generation & Review",
         "version": "1.0.0",
-        "llm_provider": content_generator.model_client.active_provider(),
+        "llm_provider": active_provider,
+        "llm_model": (
+            settings.LOCAL_LLM_MODEL
+            if active_provider == "local"
+            else settings.DEFAULT_MODEL
+            if active_provider == "gemini"
+            else "template"
+        ),
+        "local_llm_runtime": settings.LOCAL_LLM_RUNTIME if active_provider == "local" else None,
         "video_provider": _resolved_video_provider(),
     }
 
@@ -320,25 +332,145 @@ def health_check():
 def get_current_user_role(auth: AuthContext = Depends(get_auth_context)):
     return {"role": auth.role.value}
 
+def _safe_csv_cell(value: Any) -> str:
+    text = "" if value is None else str(value)
+    if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return f"'{text}"
+    return text
+
+
+def _assert_not_self_review(auth: AuthContext, generation: Optional[Dict[str, Any]], verb: str) -> None:
+    if generation is None:
+        return
+    same_user = bool(auth.user_id and generation.get("created_by_user_id") == auth.user_id)
+    same_token = bool(
+        not auth.user_id and auth.token_id and generation.get("created_by_token_id") == auth.token_id
+    )
+    if same_user or same_token:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Separation of duties: you cannot {verb} a draft you generated yourself.",
+        )
+
+
+def _caller_owns_generation(auth: AuthContext, generation: Dict[str, Any]) -> bool:
+    owns_by_user = bool(auth.user_id and generation.get("created_by_user_id") == auth.user_id)
+    owns_by_token = bool(
+        not auth.user_id and auth.token_id and generation.get("created_by_token_id") == auth.token_id
+    )
+    owns_legacy = bool(
+        not auth.user_id
+        and not auth.token_id
+        and generation.get("created_by_user_id") is None
+        and generation.get("created_by_token_id") is None
+    )
+    return owns_by_user or owns_by_token or owns_legacy
+
+
 @router.get("/v1/security/audit-trail", tags=["Security Governance"])
 def get_audit_trail(
     limit: int = 50,
     _auth: AuthContext = Depends(require_permission(Permission.AUDIT_READ)),
 ):
     """
-    Reviewer/Admin access to immutable security audit trail.
+    Reviewer/Admin access to immutable, hash-chained security audit trail.
     Exposes security decisions and flags without leaking credentials.
     """
     events = audit_logger.get_recent_events(limit=limit)
+    integrity = audit_logger.verify_chain()
     return {
         "total_records": len(events),
-        "events": events
+        "integrity": integrity,
+        "events": events,
     }
+
+
+@router.get("/v1/security/audit-trail/export", tags=["Security Governance"])
+def export_audit_trail(
+    format: str = Query(default="csv", pattern="^(csv|json)$"),
+    limit: int = Query(default=500, ge=1, le=2000),
+    _auth: AuthContext = Depends(require_permission(Permission.AUDIT_READ)),
+):
+    """Exports tamper-evident security audit log as CSV (formula-safe) or JSON."""
+    events = audit_logger.get_export_events(limit=limit)
+    integrity = audit_logger.verify_chain()
+
+    if format == "json":
+        payload = json.dumps(
+            {"integrity": integrity, "total_records": len(events), "events": events},
+            indent=2,
+            ensure_ascii=False,
+        )
+        return Response(
+            content=payload,
+            media_type="application/json; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="formax-security-audit.json"'},
+        )
+
+    buf = StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([
+        "id",
+        "timestamp",
+        "request_id",
+        "client_ip",
+        "decision",
+        "risk_score",
+        "reason_code",
+        "sensitive_flags",
+        "detected_signals",
+        "output_types",
+        "source_length",
+        "prev_hash",
+        "entry_hash",
+    ])
+    for ev in events:
+        writer.writerow([
+            _safe_csv_cell(ev.get("id", "")),
+            _safe_csv_cell(ev.get("timestamp", "")),
+            _safe_csv_cell(ev.get("request_id", "")),
+            _safe_csv_cell(ev.get("client_ip", "")),
+            _safe_csv_cell(ev.get("decision", "")),
+            _safe_csv_cell(ev.get("risk_score", 0.0)),
+            _safe_csv_cell(ev.get("reason_code", "")),
+            _safe_csv_cell("; ".join(ev.get("sensitive_flags") or [])),
+            _safe_csv_cell("; ".join(ev.get("detected_signals") or [])),
+            _safe_csv_cell("; ".join(ev.get("output_types") or [])),
+            _safe_csv_cell(ev.get("source_length", 0)),
+            _safe_csv_cell(ev.get("prev_hash", "")),
+            _safe_csv_cell(ev.get("entry_hash", "")),
+        ])
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="formax-security-audit.csv"'},
+    )
+
+
+@router.get("/v1/generations/queue-summary", tags=["Generation Review"])
+def get_generation_queue_summary(
+    auth: AuthContext = Depends(get_auth_context),
+):
+    can_read_all = auth.has_permission(Permission.GENERATIONS_READ_ALL)
+    can_read_own = auth.has_permission(Permission.GENERATIONS_READ_OWN)
+    if not can_read_all and not can_read_own:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Your role does not have permission to read generations.",
+        )
+    return generation_store.get_queue_summary(
+        owner_user_id=auth.user_id,
+        owner_token_id=auth.token_id,
+        restrict_to_owner=not can_read_all,
+    )
+
 
 @router.get("/v1/generations", tags=["Generation Review"])
 def list_generations(
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    review_status: Optional[str] = Query(default=None),
+    search: Optional[str] = Query(default=None, max_length=120),
     auth: AuthContext = Depends(get_auth_context),
 ):
     can_read_all = auth.has_permission(Permission.GENERATIONS_READ_ALL)
@@ -355,8 +487,11 @@ def list_generations(
             owner_user_id=auth.user_id,
             owner_token_id=auth.token_id,
             restrict_to_owner=not can_read_all,
+            review_status=review_status,
+            search=search,
         )
     }
+
 
 @router.get("/v1/generations/{generation_id}", tags=["Generation Review"])
 def get_generation(
@@ -373,29 +508,19 @@ def get_generation(
     generation = generation_store.get_generation(generation_id)
     if generation is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Generation not found.")
-    if not can_read_all:
-        owns_by_user = bool(auth.user_id and generation.get("created_by_user_id") == auth.user_id)
-        owns_by_token = bool(
-            not auth.user_id and auth.token_id and generation.get("created_by_token_id") == auth.token_id
+    if not can_read_all and not _caller_owns_generation(auth, generation):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Operators can only view generations they created.",
         )
-        owns_legacy = bool(
-            not auth.user_id
-            and not auth.token_id
-            and generation.get("created_by_user_id") is None
-            and generation.get("created_by_token_id") is None
-        )
-        if not (owns_by_user or owns_by_token or owns_legacy):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Operators can only view generations they created.",
-            )
     return generation
+
 
 @router.patch("/v1/outputs/{output_id}", tags=["Generation Review"])
 def edit_generated_output(
     output_id: str,
     update: GenerateOutputUpdate,
-    _auth: AuthContext = Depends(require_permission(Permission.DRAFT_EDIT)),
+    auth: AuthContext = Depends(get_auth_context),
 ):
     existing = generation_store.get_output(output_id)
     if existing is None:
@@ -403,6 +528,18 @@ def edit_generated_output(
     generation = generation_store.get_generation(existing["generation_id"])
     if generation is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Generation not found.")
+
+    can_edit = auth.has_permission(Permission.DRAFT_EDIT)
+    can_resubmit = (
+        auth.has_permission(Permission.PIPELINE_RUN)
+        and existing["review_status"] == "changes_requested"
+        and _caller_owns_generation(auth, generation)
+    )
+    if not (can_edit or can_resubmit):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Missing permission to edit this draft (operators can only revise drafts with changes requested).",
+        )
 
     context = StructuredContext.model_validate(generation["context"])
     output = GenerateOutputItem(
@@ -413,10 +550,16 @@ def edit_generated_output(
         body=update.body,
     )
     validation = validate_output(context, output)
-    updated = generation_store.update_output(output_id, output, validation)
+    updated = generation_store.update_output(
+        output_id,
+        output,
+        validation,
+        editor_username=auth.username,
+    )
     if updated is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Generated output not found.")
     return updated
+
 
 @router.post("/v1/outputs/{output_id}/approve", tags=["Generation Review"])
 def approve_generated_output(
@@ -427,23 +570,56 @@ def approve_generated_output(
     if output is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Generated output not found.")
     generation = generation_store.get_generation(output["generation_id"])
-    if generation is not None:
-        same_user = bool(auth.user_id and generation.get("created_by_user_id") == auth.user_id)
-        same_token = bool(
-            not auth.user_id and auth.token_id and generation.get("created_by_token_id") == auth.token_id
-        )
-        if same_user or same_token:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Separation of duties: you cannot approve a draft you generated yourself.",
-            )
+    _assert_not_self_review(auth, generation, "approve")
     validation = OutputValidation.model_validate(output["validation"])
     if not validation.schema_valid or not validation.consistency_valid:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={"message": "Output must pass schema and consistency validation before approval.", "issues": validation.issues},
         )
-    return generation_store.approve_output(output_id, approved_by_user_id=auth.user_id)
+    return generation_store.approve_output(
+        output_id,
+        approved_by_user_id=auth.user_id,
+        approved_by_username=auth.username,
+    )
+
+
+@router.post("/v1/outputs/{output_id}/request-changes", tags=["Generation Review"])
+def request_changes_on_output(
+    output_id: str,
+    payload: GenerationReviewNoteRequest,
+    auth: AuthContext = Depends(require_permission(Permission.DRAFT_APPROVE)),
+):
+    output = generation_store.get_output(output_id)
+    if output is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Generated output not found.")
+    generation = generation_store.get_generation(output["generation_id"])
+    _assert_not_self_review(auth, generation, "review")
+    return generation_store.request_changes(
+        output_id,
+        payload.note,
+        reviewer_user_id=auth.user_id,
+        reviewer_username=auth.username,
+    )
+
+
+@router.post("/v1/outputs/{output_id}/reject", tags=["Generation Review"])
+def reject_generated_output(
+    output_id: str,
+    payload: GenerationReviewNoteRequest,
+    auth: AuthContext = Depends(require_permission(Permission.DRAFT_APPROVE)),
+):
+    output = generation_store.get_output(output_id)
+    if output is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Generated output not found.")
+    generation = generation_store.get_generation(output["generation_id"])
+    _assert_not_self_review(auth, generation, "reject")
+    return generation_store.reject_output(
+        output_id,
+        payload.note,
+        reviewer_user_id=auth.user_id,
+        reviewer_username=auth.username,
+    )
 
 @router.post("/v1/outputs/{output_id}/export", tags=["Generation Review"])
 def record_generated_output_export(
@@ -738,6 +914,42 @@ def download_video_job(
     return FileResponse(path, media_type="video/mp4", filename=f"formax-{video_job_id[:8]}.mp4")
 
 
+@router.get("/v1/outputs/{output_id}/subtitles.srt", tags=["Video Generation"])
+def download_output_subtitles(
+    output_id: str,
+    _auth: AuthContext = Depends(require_permission(Permission.VIDEO_RENDER)),
+):
+    output = generation_store.get_output(output_id)
+    if output is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Generated output not found.")
+    if output["output_type"] != "video_package":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only video package outputs include .srt subtitles.",
+        )
+    if output["review_status"] != "approved":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Approve the video package before exporting .srt subtitles.",
+        )
+
+    item = GenerateOutputItem(
+        output_type=output["output_type"],
+        title=output["title"],
+        summary=output["summary"],
+        key_points=output["key_points"],
+        body=output["body"],
+    )
+    srt_content = build_srt_subtitles(item)
+    generation_store.record_video_event(output_id, "subtitles_downloaded")
+    safe_slug = re.sub(r"[^A-Za-z0-9_-]+", "-", output["title"]).strip("-")[:48] or "formax-subtitles"
+    return Response(
+        content=srt_content,
+        media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{safe_slug}.srt"'},
+    )
+
+
 @router.post(
     "/v1/ingestion/classify",
     response_model=ContentTypeResult,
@@ -793,9 +1005,14 @@ def inspect_source_security(
     if settings.ENABLE_PII_REDACTION:
         clean_text, sensitive_flags, redacted_counts = sensitive_filter.redact_with_counts(clean_text)
 
-    risk_score, signals = detector.scan(clean_text)
+    risk_score, signals, signal_matches = detector.scan_with_matches(clean_text)
     security_result = evaluate_security_policy(risk_score, signals)
     total_redactions = sum(redacted_counts.values())
+    redaction_tokens = [
+        replacement
+        for _, replacement, _ in PII_PATTERNS
+        if replacement in clean_text
+    ]
     security_result = security_result.model_copy(
         update={
             "sensitive_flags": sensitive_flags,
@@ -822,6 +1039,8 @@ def inspect_source_security(
         sanitized_preview=clean_text,
         redacted_counts=redacted_counts,
         total_redactions=total_redactions,
+        signal_matches=signal_matches,
+        redaction_tokens=redaction_tokens,
         content_type=classification.content_type,
         domain=classification.domain,
         suggested_outputs=list(classification.suggested_outputs),
@@ -1048,4 +1267,13 @@ def generate_compat(
         generation_mode=_generation_mode_for(outputs),
         security=security_result,
         validation=validation,
+        sanitized_source=structured_context.source_text,
+        context_summary={
+            "topic": structured_context.topic,
+            "domain": structured_context.domain,
+            "urgency": structured_context.urgency,
+            "key_facts": structured_context.key_facts,
+            "entities": structured_context.entities,
+            "missing_information": structured_context.missing_information,
+        },
     )

@@ -1,4 +1,4 @@
-from typing import List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 from .context import StructuredContext
 from .security import SecurityAssessmentResult
@@ -21,6 +21,9 @@ class GenerateOutputItem(BaseModel):
     body: str
     output_id: Optional[str] = None
     review_status: str = "draft"
+    review_note: Optional[str] = None
+    reviewed_by_username: Optional[str] = None
+    previous_version: Optional[Dict[str, Any]] = None
     generation_mode: Optional[
         Literal["gemini", "local_llm", "template", "template_fallback"]
     ] = None
@@ -37,6 +40,8 @@ class GenerateResponse(BaseModel):
     generation_mode: str = "template"
     security: Optional[SecurityAssessmentResult] = None
     validation: Optional[OutputValidation] = None
+    sanitized_source: Optional[str] = None
+    context_summary: Optional[Dict[str, Any]] = None
 
 
 class ProcessResponse(BaseModel):
@@ -59,3 +64,7 @@ class GenerateOutputUpdate(BaseModel):
     summary: str = Field(..., min_length=1, max_length=5000)
     key_points: List[str] = Field(default_factory=list, max_length=100)
     body: str = Field(..., min_length=1, max_length=50000)
+
+
+class GenerationReviewNoteRequest(BaseModel):
+    note: str = Field(..., min_length=3, max_length=2000)

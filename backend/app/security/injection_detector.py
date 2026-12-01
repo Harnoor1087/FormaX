@@ -59,27 +59,42 @@ class InjectionDetector:
     def __init__(self, rules=None):
         self.rules = rules or INJECTION_RULES
 
+    def scan_with_matches(self, text: str) -> Tuple[float, List[str], List[str]]:
+        """
+        Scans normalized text for prompt injection signals and returns matched substrings.
+        Returns:
+            Tuple of (cumulative_risk_score: float [0.0 - 1.0], detected_signals: List[str], matched_phrases: List[str])
+        """
+        if not text:
+            return 0.0, [], []
+
+        detected_signals = []
+        matched_phrases: List[str] = []
+        seen_phrases = set()
+        max_score = 0.0
+        additive_score = 0.0
+
+        for pattern, weight, signal_id in self.rules:
+            matches = list(re.finditer(pattern, text))
+            if matches:
+                detected_signals.append(f"{signal_id} (count={len(matches)})")
+                if weight > max_score:
+                    max_score = weight
+                additive_score += weight * 0.1 * min(len(matches), 3)
+                for match in matches:
+                    snippet = match.group(0).strip()
+                    if snippet and snippet.lower() not in seen_phrases:
+                        seen_phrases.add(snippet.lower())
+                        matched_phrases.append(snippet)
+
+        final_score = min(round(max_score + additive_score, 2), 1.0)
+        return final_score, detected_signals, matched_phrases
+
     def scan(self, text: str) -> Tuple[float, List[str]]:
         """
         Scans normalized text for prompt injection signals.
         Returns:
             Tuple of (cumulative_risk_score: float [0.0 - 1.0], detected_signals: List[str])
         """
-        if not text:
-            return 0.0, []
-
-        detected_signals = []
-        max_score = 0.0
-        additive_score = 0.0
-
-        for pattern, weight, signal_id in self.rules:
-            matches = re.findall(pattern, text)
-            if matches:
-                detected_signals.append(f"{signal_id} (count={len(matches)})")
-                if weight > max_score:
-                    max_score = weight
-                additive_score += weight * 0.1 * min(len(matches), 3)
-
-        # Total score combines highest single threat + small additive factor, capped at 1.0
-        final_score = min(round(max_score + additive_score, 2), 1.0)
-        return final_score, detected_signals
+        score, signals, _ = self.scan_with_matches(text)
+        return score, signals

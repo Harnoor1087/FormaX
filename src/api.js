@@ -171,14 +171,61 @@ export async function inspectSourceSecurity(payload, accessToken) {
 }
 
 export async function getSecurityAuditTrail(limit = 50, accessToken) {
-  if (USE_MOCK) return { total_records: 0, events: [] };
+  if (USE_MOCK) return { total_records: 0, integrity: { valid: true, total_events: 0, verified_events: 0, head_hash: 'GENESIS' }, events: [] };
   const safeLimit = Math.max(1, Math.min(200, Number(limit) || 50));
   return request(`/api/v1/security/audit-trail?limit=${safeLimit}`, {}, accessToken);
 }
 
-export async function listGenerations(accessToken) {
+export async function exportSecurityAudit(format = 'csv', accessToken) {
+  const safeFormat = format === 'json' ? 'json' : 'csv';
+  let response;
+  try {
+    response = await fetch(
+      `${BASE}/api/v1/security/audit-trail/export?format=${safeFormat}`,
+      { headers: { Authorization: `Bearer ${accessToken}` } },
+    );
+  } catch {
+    throw new Error('Cannot reach the server. Check that the backend is running.');
+  }
+  if (!response.ok) {
+    let detail = '';
+    try {
+      const body = await response.json();
+      detail = typeof body.detail === 'string' ? body.detail : body.detail?.message;
+    } catch { /* non-JSON error body */ }
+    throw new Error(detail || `The server returned an error (${response.status}).`);
+  }
+  return {
+    blob: await response.blob(),
+    filename: response.headers.get('Content-Disposition')?.match(/filename="([^"]+)"/)?.[1]
+      || `formax-security-audit.${safeFormat}`,
+  };
+}
+
+export async function getQueueSummary(accessToken) {
+  if (USE_MOCK) {
+    return {
+      total_generations: 0,
+      pending_review_outputs: 0,
+      changes_requested_outputs: 0,
+      approved_outputs: 0,
+      rejected_outputs: 0,
+    };
+  }
+  return request('/api/v1/generations/queue-summary', {}, accessToken);
+}
+
+export async function listGenerations(accessToken, filters = {}) {
   if (USE_MOCK) return [];
-  const result = await request('/api/v1/generations', {}, accessToken);
+  const params = new URLSearchParams();
+  if (filters.reviewStatus && filters.reviewStatus !== 'all') {
+    params.set('review_status', filters.reviewStatus);
+  }
+  if (filters.search && filters.search.trim()) {
+    params.set('search', filters.search.trim());
+  }
+  const qs = params.toString();
+  const result = await request(`/api/v1/generations${qs ? `?${qs}` : ''}`, {}, accessToken);
   return result.generations;
 }
 
@@ -198,8 +245,49 @@ export async function approveOutput(outputId, accessToken) {
   return request(`/api/v1/outputs/${encodeURIComponent(outputId)}/approve`, { method: 'POST' }, accessToken);
 }
 
+export async function requestOutputChanges(outputId, note, accessToken) {
+  return request(`/api/v1/outputs/${encodeURIComponent(outputId)}/request-changes`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ note }),
+  }, accessToken);
+}
+
+export async function rejectOutput(outputId, note, accessToken) {
+  return request(`/api/v1/outputs/${encodeURIComponent(outputId)}/reject`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ note }),
+  }, accessToken);
+}
+
 export async function recordExport(outputId, accessToken) {
   return request(`/api/v1/outputs/${encodeURIComponent(outputId)}/export`, { method: 'POST' }, accessToken);
+}
+
+export async function downloadSubtitlesSrt(outputId, accessToken) {
+  let response;
+  try {
+    response = await fetch(
+      `${BASE}/api/v1/outputs/${encodeURIComponent(outputId)}/subtitles.srt`,
+      { headers: { Authorization: `Bearer ${accessToken}` } },
+    );
+  } catch {
+    throw new Error('Cannot reach the server. Check that the backend is running.');
+  }
+  if (!response.ok) {
+    let detail = '';
+    try {
+      const body = await response.json();
+      detail = typeof body.detail === 'string' ? body.detail : body.detail?.message;
+    } catch { /* non-JSON error body */ }
+    throw new Error(detail || `The server returned an error (${response.status}).`);
+  }
+  return {
+    blob: await response.blob(),
+    filename: response.headers.get('Content-Disposition')?.match(/filename="([^"]+)"/)?.[1]
+      || 'formax-subtitles.srt',
+  };
 }
 
 export async function exportPresentationPptx(outputId, accessToken) {

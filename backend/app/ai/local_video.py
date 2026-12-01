@@ -56,6 +56,60 @@ def _parse_scenes(output: GenerateOutputItem) -> List[Dict[str, str]]:
     return scenes
 
 
+def _format_srt_timestamp(total_seconds: float) -> str:
+    millis = max(0, int(round(total_seconds * 1000)))
+    hours = millis // 3_600_000
+    millis %= 3_600_000
+    minutes = millis // 60_000
+    millis %= 60_000
+    seconds = millis // 1000
+    millis %= 1000
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d},{millis:03d}"
+
+
+def build_srt_subtitles(output: GenerateOutputItem) -> str:
+    scenes = _parse_scenes(output)
+    scene_count = max(1, len(scenes))
+    seconds_per_scene = max(2.0, round(8.0 / scene_count, 2))
+    blocks: List[str] = []
+
+    for idx, scene in enumerate(scenes):
+        start_sec = idx * seconds_per_scene
+        end_sec = (idx + 1) * seconds_per_scene
+        subtitle_text = (scene.get("subtitle") or scene.get("heading") or output.title).strip()
+        wrapped = "\n".join(textwrap.wrap(subtitle_text, width=54)[:2])
+        blocks.append(
+            f"{idx + 1}\n"
+            f"{_format_srt_timestamp(start_sec)} --> {_format_srt_timestamp(end_sec)}\n"
+            f"{wrapped}\n"
+        )
+
+    return "\n".join(blocks)
+
+
+def _synthesize_offline_narration(scenes: List[Dict[str, str]], output_wav: Path) -> bool:
+    tts_bin = shutil.which("espeak-ng") or shutil.which("espeak")
+    if not tts_bin:
+        return False
+    narration_text = ". ".join(
+        (scene.get("subtitle") or scene.get("heading") or "").strip()
+        for scene in scenes
+        if (scene.get("subtitle") or scene.get("heading"))
+    ).strip()
+    if not narration_text:
+        return False
+    try:
+        proc = subprocess.run(
+            [tts_bin, "-w", str(output_wav), narration_text[:1500]],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        return proc.returncode == 0 and output_wav.is_file() and output_wav.stat().st_size > 44
+    except Exception:
+        return False
+
+
 def render_local_mp4(output: GenerateOutputItem, destination: Path) -> None:
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
@@ -121,6 +175,9 @@ def render_local_mp4(output: GenerateOutputItem, destination: Path) -> None:
         concat_file = tmp / "frames.txt"
         concat_file.write_text("\n".join(concat_lines), encoding="utf-8")
 
+        voice_wav = tmp / "voiceover.wav"
+        has_voice = _synthesize_offline_narration(scenes, voice_wav)
+
         cmd = [
             ffmpeg_bin,
             "-y",
@@ -130,23 +187,28 @@ def render_local_mp4(output: GenerateOutputItem, destination: Path) -> None:
             "0",
             "-i",
             str(concat_file),
-            "-f",
-            "lavfi",
-            "-i",
-            "anullsrc=channel_layout=stereo:sample_rate=44100",
-            "-shortest",
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            "-r",
-            "24",
-            "-c:a",
-            "aac",
-            "-movflags",
-            "+faststart",
-            str(temporary_path),
         ]
+        if has_voice:
+            cmd.extend(["-i", str(voice_wav)])
+        else:
+            cmd.extend(["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"])
+
+        cmd.extend(
+            [
+                "-shortest",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-r",
+                "24",
+                "-c:a",
+                "aac",
+                "-movflags",
+                "+faststart",
+                str(temporary_path),
+            ]
+        )
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         if proc.returncode != 0 or not temporary_path.is_file() or temporary_path.stat().st_size == 0:
             temporary_path.unlink(missing_ok=True)

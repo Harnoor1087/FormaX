@@ -35,6 +35,7 @@ export function Sidebar({
   authError = '',
   connecting = false,
   mock = false,
+  queueCount = 0,
 }) {
   const [token, setToken] = useState('');
 
@@ -126,7 +127,7 @@ export function Sidebar({
             aria-current={page === 'history' ? 'page' : undefined}
             onClick={() => onNavigate('history')}
           >
-            <ClockIcon /> History
+            <ClockIcon /> History {queueCount > 0 && <em className="mono">{queueCount}</em>}
           </button>
         )}
         {canReadAudit && (

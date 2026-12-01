@@ -7,6 +7,9 @@ from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+_TAILSCALE_CGNAT = ipaddress.ip_network("100.64.0.0/10")
+
+
 def _is_allowed_local_llm_url(raw_url: str) -> bool:
     parsed = urlparse(raw_url.strip())
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
@@ -18,7 +21,7 @@ def _is_allowed_local_llm_url(raw_url: str) -> bool:
         ip = ipaddress.ip_address(host)
     except ValueError:
         return False
-    return ip.is_loopback or ip.is_private
+    return ip.is_loopback or ip.is_private or (ip.version == 4 and ip in _TAILSCALE_CGNAT)
 
 
 class Settings(BaseSettings):
